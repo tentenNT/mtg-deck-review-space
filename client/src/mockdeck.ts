@@ -47,6 +47,84 @@ function countLines(names: string[]): string[] {
   return [...counts.entries()].map(([name, n]) => `${n} ${name}`);
 }
 
+// ---- 構築状態の自動保存 ----
+// 状態変更を600ms待ってまとめて保存する。タブ切り替え（アンマウント）や
+// 別ドラフト読み込みの直前に flush することで、保存待ちの変更を失わない。
+// 保存は直列化し、古い状態が新しい状態を上書きしないようにする。
+// 有効化されていない間（読み込み中）と、対象ドラフトが違う状態は保存しない。
+
+export interface DeckSaveState {
+  draftId: string;
+  sideIndexes: number[];
+  basics: Basics;
+}
+
+export interface DeckAutosave {
+  // 対象ドラフトを切り替える。切り替え前の保存待ちは先に保存する。
+  setActiveDraft: (draftId: string) => void;
+  setEnabled: (enabled: boolean) => void;
+  schedule: (state: DeckSaveState) => void;
+  flush: () => Promise<void>;
+  dispose: () => Promise<void>;
+}
+
+export function createDeckAutosave(
+  save: (state: DeckSaveState) => Promise<unknown>,
+  delayMs = 600,
+): DeckAutosave {
+  let activeDraftId = "";
+  let enabled = false;
+  let pending: DeckSaveState | null = null;
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  let chain: Promise<void> = Promise.resolve();
+
+  const appendSave = (state: DeckSaveState) => {
+    chain = chain.then(async () => {
+      try {
+        await save(state);
+      } catch {
+        // 保存失敗は次回変更時に再試行される（状態は画面側に残る）。
+      }
+    });
+  };
+
+  const flush = async (): Promise<void> => {
+    if (timer) {
+      clearTimeout(timer);
+      timer = null;
+    }
+    if (pending) {
+      appendSave(pending);
+      pending = null;
+    }
+    await chain;
+  };
+
+  return {
+    setActiveDraft: (draftId: string) => {
+      if (pending && pending.draftId !== draftId) {
+        appendSave(pending);
+        pending = null;
+      }
+      activeDraftId = draftId;
+    },
+    setEnabled: (v: boolean) => {
+      enabled = v;
+    },
+    schedule: (state: DeckSaveState) => {
+      if (!enabled || state.draftId !== activeDraftId) return;
+      pending = state;
+      if (timer) clearTimeout(timer);
+      timer = setTimeout(() => {
+        timer = null;
+        void flush();
+      }, delayMs);
+    },
+    flush,
+    dispose: flush,
+  };
+}
+
 // 既存形式のデッキリスト（Deck / Sideboard）を組み立てる。
 export function buildMockDeckText(
   pool: PoolCard[],

@@ -25,6 +25,7 @@ import {
   BASIC_NAMES,
   buildMockDeckText,
   canJudge,
+  createDeckAutosave,
   EMPTY_BASICS,
   mainTotal,
   type Basics,
@@ -135,14 +136,34 @@ function MockTab({ onSaved }: { onSaved: () => void }) {
   } | null>(null);
   const [judgeError, setJudgeError] = useState("");
   const judgeGuardRef = useRef(createLatestRequestGuard());
-  const saveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  // 構築状態の自動保存。タブ切り替え（アンマウント）や別ドラフト読み込みで
+  // 保存待ちの変更を失わないよう、flush を明示的に呼ぶ。
+  const autosaveRef = useRef(createDeckAutosave((s) => api.saveMockDeck(s), 600));
+
+  useEffect(() => {
+    const autosave = autosaveRef.current;
+    const onBeforeUnload = () => {
+      void autosave.flush();
+    };
+    window.addEventListener("beforeunload", onBeforeUnload);
+    return () => {
+      window.removeEventListener("beforeunload", onBeforeUnload);
+      void autosave.dispose();
+    };
+  }, []);
 
   const fetchMock = useMutation({
     mutationFn: () => api.fetchMockDraft({ url: url.trim() }),
+    onMutate: async () => {
+      // 読み込み開始時に自動保存を止め、保存待ち分は現在のドラフトへ保存する。
+      autosaveRef.current.setEnabled(false);
+      await autosaveRef.current.flush();
+    },
     onSuccess: async (r) => {
       if (!r.ok) {
         setError(r.error);
         setNotice("");
+        if (loaded) autosaveRef.current.setEnabled(true);
         return;
       }
       setError("");
@@ -152,14 +173,21 @@ function MockTab({ onSaved }: { onSaved: () => void }) {
       setJudgeResult(null);
       setJudgeError("");
       judgeGuardRef.current.begin();
+      let restoredSide = new Set<number>();
+      let restoredBasics = EMPTY_BASICS;
       try {
         const saved = await api.getMockDeck({ draftId: r.draftId });
-        setSide(new Set(saved.sideIndexes));
-        setBasics(saved.basics);
+        restoredSide = new Set(saved.sideIndexes);
+        restoredBasics = saved.basics;
       } catch {
-        setSide(new Set());
-        setBasics(EMPTY_BASICS);
+        restoredSide = new Set();
+        restoredBasics = EMPTY_BASICS;
       }
+      setSide(restoredSide);
+      setBasics(restoredBasics);
+      // 復元が終わってから保存対象を切り替え、有効化する。
+      autosaveRef.current.setActiveDraft(r.draftId);
+      autosaveRef.current.setEnabled(true);
       setLoaded(true);
       setNotice(
         (r.cached
@@ -176,23 +204,16 @@ function MockTab({ onSaved }: { onSaved: () => void }) {
     },
   });
 
-  const saveDeck = useMutation({
-    mutationFn: (vars: { draftId: string; sideIndexes: number[]; basics: Basics }) =>
-      api.saveMockDeck(vars),
-  });
-
-  // 構築状態が変わるたびに少し待って保存する（再訪時の復元用）。
-  useEffect(() => {
-    if (!loaded || !draftId) return;
-    if (saveTimerRef.current) clearTimeout(saveTimerRef.current);
-    saveTimerRef.current = setTimeout(() => {
-      saveDeck.mutate({ draftId, sideIndexes: [...side], basics });
-    }, 600);
-    return () => {
-      if (saveTimerRef.current) clearTimeout(saveTimerRef.current);
-    };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [side, basics, draftId, loaded]);
+  // 構築状態の変更を画面へ反映し、自動保存へ渡す。
+  const commitDeck = (nextSide: Set<number>, nextBasics: Basics) => {
+    setSide(nextSide);
+    setBasics(nextBasics);
+    autosaveRef.current.schedule({
+      draftId,
+      sideIndexes: [...nextSide],
+      basics: nextBasics,
+    });
+  };
 
   const deckText = useMemo(
     () => (loaded ? buildMockDeckText(pool, side, basics) : ""),
@@ -243,12 +264,10 @@ function MockTab({ onSaved }: { onSaved: () => void }) {
   };
 
   const toggleCard = (index: number) => {
-    setSide((prev) => {
-      const next = new Set(prev);
-      if (next.has(index)) next.delete(index);
-      else next.add(index);
-      return next;
-    });
+    const next = new Set(side);
+    if (next.has(index)) next.delete(index);
+    else next.add(index);
+    commitDeck(next, basics);
     setJudgeResult(null);
     setJudgeError("");
   };
@@ -364,7 +383,7 @@ function MockTab({ onSaved }: { onSaved: () => void }) {
                     type="button"
                     aria-label={`${BASIC_JA[BASIC_NAMES[color]]}を減らす`}
                     disabled={basics[color] <= 0}
-                    onClick={() => setBasics((b) => ({ ...b, [color]: Math.max(0, b[color] - 1) }))}
+                    onClick={() => commitDeck(side, { ...basics, [color]: Math.max(0, basics[color] - 1) })}
                     className="min-h-9 min-w-9 rounded border border-[var(--border)] text-sm disabled:opacity-40"
                   >
                     −
@@ -372,7 +391,7 @@ function MockTab({ onSaved }: { onSaved: () => void }) {
                   <button
                     type="button"
                     aria-label={`${BASIC_JA[BASIC_NAMES[color]]}を増やす`}
-                    onClick={() => setBasics((b) => ({ ...b, [color]: b[color] + 1 }))}
+                    onClick={() => commitDeck(side, { ...basics, [color]: basics[color] + 1 })}
                     className="min-h-9 min-w-9 rounded border border-[var(--border)] text-sm"
                   >
                     ＋
