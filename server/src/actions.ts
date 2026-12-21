@@ -846,14 +846,20 @@ async function readJudgment(
   return rows[0];
 }
 
-// 主張を取る。取れたら { claimTime, hadJudgment, priorCreatedAt } を返し、取れなければ null。
+// 主張を取る。取れたら { claimTime, hadJudgment, priorCreatedAt, priorGeneration } を返し、取れなければ null。
 // hadJudgment は、主張前に生成済みの判定があったか（失敗時の復旧方法が変わる）。
 // priorCreatedAt は主張前の行の時刻で、失敗時に「判定の完了時刻」へ戻すために使う。
+// priorGeneration は主張前の生成通し番号で、完了時に +1 して新しい生成を識別する。
 async function tryClaimJudgment(
   ctx: Ctx,
   args: JudgeArgs,
   row: JudgmentRow | undefined,
-): Promise<{ claimTime: Date; hadJudgment: boolean; priorCreatedAt: Date | null } | null> {
+): Promise<{
+  claimTime: Date;
+  hadJudgment: boolean;
+  priorCreatedAt: Date | null;
+  priorGeneration: number;
+} | null> {
   const db = ctx.db<typeof schema>();
   const claimTime = new Date();
   if (!row) {
@@ -863,6 +869,7 @@ async function tryClaimJudgment(
         draftId: args.draftId,
         deckIndex: args.deckIndex,
         state: "generating",
+        generation: 0,
         packetHash: packetHashOf(args.packet),
         judgment: "",
         pickReview: "",
@@ -870,7 +877,9 @@ async function tryClaimJudgment(
       })
       .onConflictDoNothing()
       .returning();
-    return inserted.length > 0 ? { claimTime, hadJudgment: false, priorCreatedAt: null } : null;
+    return inserted.length > 0
+      ? { claimTime, hadJudgment: false, priorCreatedAt: null, priorGeneration: 0 }
+      : null;
   }
   const staleGenerating =
     row.state === "generating" && Date.now() - row.createdAt.getTime() > CLAIM_TTL_MS;
@@ -889,7 +898,12 @@ async function tryClaimJudgment(
     )
     .returning();
   return updated.length > 0
-    ? { claimTime, hadJudgment: row.judgment !== "", priorCreatedAt: row.createdAt }
+    ? {
+        claimTime,
+        hadJudgment: row.judgment !== "",
+        priorCreatedAt: row.createdAt,
+        priorGeneration: row.generation,
+      }
     : null;
 }
 
@@ -905,24 +919,26 @@ async function runJudge(ctx: Ctx, args: JudgeArgs): Promise<JudgeResult> {
   const db = ctx.db<typeof schema>();
   const deadline = Date.now() + WAIT_DEADLINE_MS;
   const packetHash = packetHashOf(args.packet);
-  // force の受け入れ判定の基準: 最初に読んだ時点の判定文。時刻で比べると
-  // 同じミリ秒の完了や、失敗時に復旧した旧判定を「開始後の生成」と誤認するため、
-  // 判定文そのものが基準から変わったかどうかで見る。
-  let baselineJudgment: string | null | undefined;
+  // force の受け入れ判定の基準: 最初に読んだ時点の生成通し番号（generation）。
+  // 判定文の内容で比べると、再生成結果が前回と同文の場合に完了を認識できない。
+  // 時刻で比べると、同じミリ秒の完了や失敗時の復旧を誤認する。生成ごとに
+  // 増える通し番号なら、内容や時刻によらず「開始後に完了した生成」を識別できる。
+  let baselineGeneration: number | null | undefined;
   while (true) {
     const row = await readJudgment(ctx, args.draftId, args.deckIndex);
-    if (baselineJudgment === undefined) {
-      baselineJudgment = row ? row.judgment : null;
+    if (baselineGeneration === undefined) {
+      baselineGeneration = row ? row.generation : null;
     }
     // 保存済み判定を返してよいのは、材料（パケット）が同じ場合だけ。
     // 進行中イベントの戦績確定やデータ更新でパケットが変われば作り直す。
     // force の場合は、この呼び出しの開始後に完了した生成だけを受け入れる
     // （同時forceで待つ側が、相手の再生成を受け取って二重生成を避けるため。
-    // 相手の生成が失敗して旧判定が復旧した場合は受け入れず、自分で生成する）。
+    // 相手の生成が失敗して旧判定が復旧した場合は通し番号が変わらないので
+    // 受け入れず、自分で生成する）。
     const forceSatisfied =
       !args.force ||
-      baselineJudgment === null ||
-      (row !== undefined && row.judgment !== baselineJudgment);
+      baselineGeneration === null ||
+      (row !== undefined && row.generation !== baselineGeneration);
     const acceptable =
       row && row.state === "done" && row.judgment && row.packetHash === packetHash && forceSatisfied;
     if (acceptable) {
@@ -977,6 +993,7 @@ async function runJudge(ctx: Ctx, args: JudgeArgs): Promise<JudgeResult> {
         .update(schema.judgments)
         .set({
           state: "done",
+          generation: claim.priorGeneration + 1,
           packetHash,
           judgment: out.judgment,
           pickReview: out.pickReview,

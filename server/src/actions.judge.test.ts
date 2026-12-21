@@ -12,6 +12,7 @@ type JudgmentRow = {
   draftId: string;
   deckIndex: number;
   state: string;
+  generation: number;
   packetHash: string;
   judgment: string;
   pickReview: string;
@@ -34,6 +35,7 @@ const COLUMN_TO_FIELD: Record<string, string> = {
   draft_id: "draftId",
   deck_index: "deckIndex",
   state: "state",
+  generation: "generation",
   created_at: "createdAt",
   id: "id",
 };
@@ -170,6 +172,7 @@ let inferenceCalls = 0;
 let inferenceFails = false;
 let inferenceRelease: (() => void) | null = null;
 let inferenceGated = false;
+let inferenceSameText = false;
 
 const fakeInference = {
   complete: async () => {
@@ -178,6 +181,12 @@ const fakeInference = {
       await new Promise<void>((r) => { inferenceRelease = r; });
     }
     if (inferenceFails) throw new Error("inference failed");
+    if (inferenceSameText) {
+      return {
+        judgment: "判定文（毎回同じ文）。".repeat(12),
+        pickReview: "ピックレビュー（毎回同じ文）。".repeat(12),
+      };
+    }
     return {
       judgment: `判定文（生成${inferenceCalls}回目）。`.repeat(12),
       pickReview: `ピックレビュー（生成${inferenceCalls}回目）。`.repeat(12),
@@ -219,6 +228,7 @@ describe("自動判定", () => {
     inferenceFails = false;
     inferenceRelease = null;
     inferenceGated = false;
+    inferenceSameText = false;
   });
 
   test("初回は生成して履歴へ自動保存する", async () => {
@@ -289,6 +299,7 @@ describe("自動判定", () => {
       draftId: DRAFT_ID,
       deckIndex: 2,
       state: "generating",
+      generation: 0,
       packetHash: "",
       judgment: "",
       pickReview: "",
@@ -315,6 +326,7 @@ describe("自動判定", () => {
       draftId: DRAFT_ID,
       deckIndex: 2,
       state: "generating",
+      generation: 0,
       packetHash: "",
       judgment: "",
       pickReview: "",
@@ -400,6 +412,33 @@ describe("自動判定", () => {
     expect(inferenceCalls).toBe(2);
     expect(rA.judgment).toBe(rB.judgment);
     expect(reviews.length).toBe(1);
+  });
+
+  test("再生成結果が前回と同文でも同時forceは推論1回で、後からのforceは再生成する", async () => {
+    inferenceSameText = true;
+    await judgeDraft(ctx, judgeArgs());
+    expect(inferenceCalls).toBe(1);
+    const modB = await import("./actions?workerB" as any);
+    const judgeDraftB = (modB as any).Actions.judgeDraft.handler as typeof judgeDraft;
+    inferenceGated = true;
+    const pA = judgeDraft(ctx, judgeArgs({ force: true }));
+    const pB = judgeDraftB(ctx, judgeArgs({ force: true }));
+    await new Promise((r) => setTimeout(r, 50));
+    const releaser = setInterval(() => inferenceRelease?.(), 30);
+    const [rA, rB] = await Promise.all([pA, pB]);
+    clearInterval(releaser);
+    expect(rA.ok).toBe(true);
+    expect(rB.ok).toBe(true);
+    // 同文でも生成通し番号で完了を識別できるため、後続は再生成しない
+    expect(inferenceCalls).toBe(2);
+    expect(judgments.get(`${DRAFT_ID}:2`)!.generation).toBe(2);
+    // 生成完了後に独立して行われたforceでは新たに再生成される
+    inferenceGated = false;
+    const rC = await judgeDraft(ctx, judgeArgs({ force: true }));
+    expect(rC.ok).toBe(true);
+    expect(rC.cached).toBe(false);
+    expect(inferenceCalls).toBe(3);
+    expect(judgments.get(`${DRAFT_ID}:2`)!.generation).toBe(3);
   });
 
   test("生成中に別パケットのforceが来たら、そのパケットで判定し直す", async () => {

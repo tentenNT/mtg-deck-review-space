@@ -47,6 +47,10 @@ export const judgments = sqliteTable(
     // 生成の排他状態。'generating' は生成中（created_at が取得時刻）、'done' は生成済み。
     // 複数ワーカー間でも推論を1回に保つためのDB側の主張に使う。
     state: text("state").notNull().default("done"),
+    // 生成の通し番号。生成が完了するたびに増える。判定文の内容ではなく
+    // この値で「呼び出し開始後に別ワーカーが生成を完了したか」を識別する
+    // （再生成結果が前回と同文でも完了を認識できるため）。
+    generation: integer("generation").notNull().default(0),
     // 判定時点のパケットのハッシュ（参照用。再生成の条件には使わない）。
     packetHash: text("packet_hash").notNull().default(""),
     judgment: text("judgment").notNull().default(""),

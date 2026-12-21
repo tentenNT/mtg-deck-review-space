@@ -2,6 +2,7 @@ CREATE TABLE judgments (
   draft_id TEXT NOT NULL,
   deck_index INTEGER NOT NULL,
   state TEXT NOT NULL DEFAULT 'done',
+  generation INTEGER NOT NULL DEFAULT 0,
   packet_hash TEXT NOT NULL DEFAULT '',
   judgment TEXT NOT NULL DEFAULT '',
   pick_review TEXT NOT NULL DEFAULT '',
