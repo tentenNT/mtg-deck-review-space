@@ -220,6 +220,65 @@ interface DraftBundle {
   pickCount: number;
 }
 
+// 取得途中まで保存する部分バンドル。bundle_json に { partial: true, ... } として入れる。
+// イベント結果は生JSONではなく派生値だけを保存する（アカウント系IDを含めないため）。
+// 途中で失敗しても取得済みの部分は残り、再実行時は不足分だけを取得する。
+interface EventPart {
+  wins: number;
+  losses: number;
+  format: string;
+  colors: string;
+  indices: number[];
+  usage: DraftBundle["usage"];
+  lastDeckIndex: number | null;
+  provisional: boolean;
+}
+
+interface PartialBundle {
+  partial: true;
+  event?: EventPart;
+  decks: DraftBundle["decks"];
+  picklogText: string;
+  pickCount: number;
+}
+
+type LoadResult = { bundle: DraftBundle; cached: boolean } | { error: string };
+
+function parseCachedBundle(bundleJson: string | null | undefined): {
+  complete?: DraftBundle;
+  partial?: PartialBundle;
+} {
+  if (!bundleJson) return {};
+  try {
+    const parsed = JSON.parse(bundleJson) as Record<string, unknown>;
+    if (parsed.partial === true) {
+      return { partial: parsed as unknown as PartialBundle };
+    }
+    const bundle = parsed as unknown as DraftBundle;
+    if (bundle.decks?.length) return { complete: bundle };
+  } catch {
+    // 壊れたキャッシュは無視して取得し直す
+  }
+  return {};
+}
+
+async function savePartial(ctx: Ctx, draftId: string, partial: PartialBundle): Promise<void> {
+  const db = ctx.db<typeof schema>();
+  const bundleJson = JSON.stringify(partial);
+  await db
+    .insert(schema.draftCache)
+    .values({ draftId, picklogText: partial.picklogText, pickCount: partial.pickCount, bundleJson })
+    .onConflictDoUpdate({
+      target: schema.draftCache.draftId,
+      set: {
+        picklogText: partial.picklogText,
+        pickCount: partial.pickCount,
+        bundleJson,
+        fetchedAt: new Date(),
+      },
+    });
+}
+
 function asRecord(v: unknown): Record<string, unknown> {
   return v && typeof v === "object" && !Array.isArray(v) ? (v as Record<string, unknown>) : {};
 }
@@ -373,6 +432,200 @@ function mainColors(colors: string): string {
   return [...colors].filter((c) => "WUBRG".includes(c)).sort().join("");
 }
 
+// ドラフト一式を取得する。取得済みの部分は都度キャッシュへ保存し、
+// 途中で失敗しても再実行時は不足分だけを取得する。応答に使うのは完成した
+// バンドルだけ（部分バンドルは返さない）。
+async function loadDraftBundle(ctx: Ctx, draftId: string): Promise<LoadResult> {
+  const db = ctx.db<typeof schema>();
+  const cachedRows = await db
+    .select()
+    .from(schema.draftCache)
+    .where(eq(schema.draftCache.draftId, draftId));
+  const cachedRow = cachedRows[0];
+  const parsed = parseCachedBundle(cachedRow?.bundleJson);
+  if (parsed.complete) return { bundle: parsed.complete, cached: true };
+
+  const partial: PartialBundle = parsed.partial ?? {
+    partial: true,
+    decks: [],
+    picklogText: cachedRow?.picklogText ?? "",
+    pickCount: cachedRow?.pickCount ?? 0,
+  };
+  if (!Array.isArray(partial.decks)) partial.decks = [];
+  if (!partial.picklogText && cachedRow?.picklogText) {
+    partial.picklogText = cachedRow.picklogText;
+    partial.pickCount = cachedRow.pickCount;
+  }
+
+  // 1. イベント結果（派生値だけを保存する）
+  if (!partial.event) {
+    const detailsJson = asRecord(await fetch17Json(`/data/event_details?draft_id=${draftId}`));
+    const metadata = asRecord(detailsJson.metadata);
+    const matchResults = asArray(asRecord(detailsJson.details).match_results).map(asRecord);
+    const wins = asNum(metadata.wins);
+    const losses = asNum(metadata.losses);
+    const format = asStr(metadata.format);
+    const colors = asStr(metadata.deck_colors);
+    let indices = deckIndicesFromLinks(metadata.deck_links);
+    if (!indices.length) indices = [0];
+
+    // 試合ごとの使用デッキ（未サイドボード構成 = game_results[0]）と勝敗。
+    // アカウント系ID・試合内詳細は取り出さない。
+    const usageMap = new Map<number, { wins: number; losses: number }>();
+    let lastDeckIndex: number | null = null;
+    let incomplete = false;
+    for (const match of matchResults) {
+      const games = asArray(match.game_results).map(asRecord);
+      const first = games[0];
+      const di = first && typeof first.deck_index === "number" ? first.deck_index : null;
+      if (di === null) continue;
+      lastDeckIndex = di;
+      if (typeof match.won !== "boolean") {
+        incomplete = true;
+        continue;
+      }
+      const u = usageMap.get(di) ?? { wins: 0, losses: 0 };
+      if (match.won) u.wins += 1;
+      else u.losses += 1;
+      usageMap.set(di, u);
+    }
+    const usage = indices.map((index) => ({
+      index,
+      wins: usageMap.get(index)?.wins ?? 0,
+      losses: usageMap.get(index)?.losses ?? 0,
+    }));
+    // 進行中：未完了の試合がある、または7勝・3敗のどちらにも達していない。
+    const provisional = incomplete || (wins < 7 && losses < 3);
+
+    partial.event = { wins, losses, format, colors, indices, usage, lastDeckIndex, provisional };
+    await savePartial(ctx, draftId, partial);
+  }
+  const event = partial.event;
+
+  // 2. デッキ全件（未取得の分だけ）
+  for (const index of event.indices) {
+    if (partial.decks.some((d) => d.index === index)) continue;
+    const deckJson = asRecord(
+      await fetch17Json(`/api/deck/draft/?draft_id=${draftId}&deck_index=${index}`),
+    );
+    const data = asRecord(deckJson.data ?? deckJson);
+    const { text } = deckTextFromJson(data);
+    const eventInfo = asRecord(data.event_info);
+    partial.decks.push({ index, deckText: text, colors: asStr(eventInfo.deck_colors) || event.colors });
+    await savePartial(ctx, draftId, partial);
+  }
+  const decks = [...partial.decks].sort((a, b) => a.index - b.index);
+  if (!decks.some((d) => d.deckText.trim() !== "Deck")) {
+    // 読み取れないデッキを掴んだまま固定しないよう、デッキ部分だけ捨てて
+    // 次回の再実行で取り直せるようにする（イベント結果とピックログは残す）。
+    partial.decks = [];
+    await savePartial(ctx, draftId, partial);
+    return { error: "デッキリストを読み取れませんでした。URLが自分のドラフトのものか確認してください。" };
+  }
+
+  // 3. ドラフト（ピックログ）
+  if (!partial.picklogText) {
+    const draftJson = await fetch17Json(`/data/draft?draft_id=${draftId}`);
+    const converted = picklogFromDraftJson(draftJson);
+    partial.picklogText = converted.picklogText;
+    partial.pickCount = converted.pickCount;
+    await savePartial(ctx, draftId, partial);
+  }
+  const { picklogText, pickCount } = partial;
+
+  // 差分サマリー（連続するデッキ間のメインデッキ入れ替え）。
+  const diffs: DraftBundle["diffs"] = [];
+  for (let i = 1; i < decks.length; i++) {
+    const prev = decks[i - 1];
+    const cur = decks[i];
+    if (!prev || !cur) continue;
+    const prevCounts = mainCountsFromDeckText(prev.deckText);
+    const curCounts = mainCountsFromDeckText(cur.deckText);
+    const out: { name: string; count: number }[] = [];
+    const into: { name: string; count: number }[] = [];
+    for (const [name, n] of prevCounts) {
+      const d = n - (curCounts.get(name) ?? 0);
+      if (d > 0) out.push({ name, count: d });
+    }
+    for (const [name, n] of curCounts) {
+      const d = n - (prevCounts.get(name) ?? 0);
+      if (d > 0) into.push({ name, count: d });
+    }
+    const swapped = Math.max(
+      out.reduce((a, c) => a + c.count, 0),
+      into.reduce((a, c) => a + c.count, 0),
+    );
+    const colorChanged = mainColors(prev.colors) !== mainColors(cur.colors);
+    const major = swapped >= 6 || colorChanged;
+    const majorReason = major
+      ? [
+          swapped >= 6 ? `入れ替え${swapped}枚` : "",
+          colorChanged ? `主色 ${prev.colors || "?"}→${cur.colors || "?"}` : "",
+        ]
+          .filter(Boolean)
+          .join("、")
+      : "";
+    diffs.push({ from: prev.index, to: cur.index, out, into, swapped, major, majorReason });
+  }
+
+  const multi = decks.length > 1;
+  const summaryLines = multi
+    ? event.usage.map((u) => `デッキ${u.index}: ${u.wins}勝${u.losses}敗（${u.wins + u.losses}試合）`)
+    : [];
+  const diffLines: string[] = [];
+  if (multi) {
+    for (const d of diffs) {
+      diffLines.push(
+        d.swapped === 0
+          ? `デッキ${d.from}→${d.to}: 入れ替えなし`
+          : `デッキ${d.from}→${d.to}: out ${fmtDiffCards(d.out)} / in ${fmtDiffCards(d.into)}`,
+      );
+      if (d.major) {
+        diffLines.push(`大幅な組み直し: デッキ${d.from}→${d.to}（${d.majorReason}）。敗因はデッキごとに帰属させること`);
+      }
+    }
+  }
+
+  const bundle: DraftBundle = {
+    record: `${event.wins}勝${event.losses}敗`,
+    format: event.format,
+    colors: event.colors,
+    provisional: event.provisional,
+    defaultMainDeckIndex:
+      event.lastDeckIndex !== null && decks.some((d) => d.index === event.lastDeckIndex)
+        ? event.lastDeckIndex
+        : (decks[decks.length - 1]?.index ?? 0),
+    decks,
+    usage: event.usage,
+    diffs,
+    summaryLines,
+    diffLines,
+    picklogText,
+    pickCount,
+  };
+  await db
+    .insert(schema.draftCache)
+    .values({ draftId, picklogText, pickCount, bundleJson: JSON.stringify(bundle) })
+    .onConflictDoUpdate({
+      target: schema.draftCache.draftId,
+      set: { picklogText, pickCount, bundleJson: JSON.stringify(bundle), fetchedAt: new Date() },
+    });
+  return { bundle, cached: false };
+}
+
+// 同じ draft_id への同時実行は1つの取得にまとめる（17Landsへの重複取得を防ぐ）。
+const inFlightBundles = new Map<string, Promise<LoadResult>>();
+
+function loadDraftBundleShared(ctx: Ctx, draftId: string): Promise<LoadResult> {
+  const existing = inFlightBundles.get(draftId);
+  if (existing) return existing;
+  const p = loadDraftBundle(ctx, draftId).finally(() => {
+    inFlightBundles.delete(draftId);
+  });
+  inFlightBundles.set(draftId, p);
+  return p;
+}
+
 export const Actions = {
   listReviews: defineAction({
     description: "保存済みレビューを新しい順に一覧する（初回は2026-12-20のサンプルを履歴第1号として入れる）。",
@@ -402,7 +655,7 @@ export const Actions = {
 
   fetchDraft: defineAction({
     description:
-      "17Landsのドラフト／デッキ／イベント結果URLから、イベント結果・デッキ全件・ピックログをサーバー側で取得する（draft_id単位でキャッシュし再取得しない）。",
+      "17Landsのドラフト／デッキ／イベント結果URLから、イベント結果・デッキ全件・ピックログをサーバー側で取得する（draft_id単位でキャッシュし、取得済みの部分は再取得しない）。",
     request: z.object({ url: z.string().trim().min(1).max(500) }),
     response: fetchDraftResponse,
     async handler(ctx, args): Promise<FetchDraftResult> {
@@ -434,13 +687,6 @@ export const Actions = {
         );
       }
       const { draftId, deckIndex: specifiedIndex } = ref;
-      const db = ctx.db<typeof schema>();
-      const cachedRows = await db
-        .select()
-        .from(schema.draftCache)
-        .where(eq(schema.draftCache.draftId, draftId));
-      const cachedRow = cachedRows[0];
-
       const respond = (bundle: DraftBundle, cached: boolean): FetchDraftResult => {
         const specified =
           specifiedIndex !== null && bundle.decks.some((d) => d.index === specifiedIndex);
@@ -465,162 +711,10 @@ export const Actions = {
         };
       };
 
-      if (cachedRow?.bundleJson) {
-        try {
-          const bundle = JSON.parse(cachedRow.bundleJson) as DraftBundle;
-          if (bundle.decks?.length) return respond(bundle, true);
-        } catch {
-          // 壊れたキャッシュは無視して取得し直す
-        }
-      }
-
       try {
-        // 1. イベント結果
-        const detailsJson = asRecord(await fetch17Json(`/data/event_details?draft_id=${draftId}`));
-        const metadata = asRecord(detailsJson.metadata);
-        const matchResults = asArray(asRecord(detailsJson.details).match_results).map(asRecord);
-        const wins = asNum(metadata.wins);
-        const losses = asNum(metadata.losses);
-        const format = asStr(metadata.format);
-        const colors = asStr(metadata.deck_colors);
-        let indices = deckIndicesFromLinks(metadata.deck_links);
-        if (!indices.length) indices = [0];
-
-        // 試合ごとの使用デッキ（未サイドボード構成 = game_results[0]）と勝敗。
-        // アカウント系ID・試合内詳細は取り出さない。
-        const usageMap = new Map<number, { wins: number; losses: number }>();
-        let lastDeckIndex: number | null = null;
-        let incomplete = false;
-        for (const match of matchResults) {
-          const games = asArray(match.game_results).map(asRecord);
-          const first = games[0];
-          const di = first && typeof first.deck_index === "number" ? first.deck_index : null;
-          if (di === null) continue;
-          lastDeckIndex = di;
-          if (typeof match.won !== "boolean") {
-            incomplete = true;
-            continue;
-          }
-          const u = usageMap.get(di) ?? { wins: 0, losses: 0 };
-          if (match.won) u.wins += 1;
-          else u.losses += 1;
-          usageMap.set(di, u);
-        }
-        const usage = indices.map((index) => ({
-          index,
-          wins: usageMap.get(index)?.wins ?? 0,
-          losses: usageMap.get(index)?.losses ?? 0,
-        }));
-        // 進行中：未完了の試合がある、または7勝・3敗のどちらにも達していない。
-        const provisional = incomplete || (wins < 7 && losses < 3);
-
-        // 2. デッキ全件
-        const decks: DraftBundle["decks"] = [];
-        for (const index of indices) {
-          const deckJson = asRecord(
-            await fetch17Json(`/api/deck/draft/?draft_id=${draftId}&deck_index=${index}`),
-          );
-          const data = asRecord(deckJson.data ?? deckJson);
-          const { text } = deckTextFromJson(data);
-          const eventInfo = asRecord(data.event_info);
-          decks.push({ index, deckText: text, colors: asStr(eventInfo.deck_colors) || colors });
-        }
-        if (!decks.some((d) => d.deckText.trim() !== "Deck")) {
-          return fail(
-            "デッキリストを読み取れませんでした。URLが自分のドラフトのものか確認してください。" + retryGuide,
-          );
-        }
-
-        // 3. ドラフト（ピックログ）。既存キャッシュにピックログがあれば再取得しない。
-        let picklogText = cachedRow?.picklogText ?? "";
-        let pickCount = cachedRow?.pickCount ?? 0;
-        if (!picklogText) {
-          const draftJson = await fetch17Json(`/data/draft?draft_id=${draftId}`);
-          const converted = picklogFromDraftJson(draftJson);
-          picklogText = converted.picklogText;
-          pickCount = converted.pickCount;
-        }
-
-        // 差分サマリー（連続するデッキ間のメインデッキ入れ替え）。
-        const diffs: DraftBundle["diffs"] = [];
-        for (let i = 1; i < decks.length; i++) {
-          const prev = decks[i - 1];
-          const cur = decks[i];
-          if (!prev || !cur) continue;
-          const prevCounts = mainCountsFromDeckText(prev.deckText);
-          const curCounts = mainCountsFromDeckText(cur.deckText);
-          const out: { name: string; count: number }[] = [];
-          const into: { name: string; count: number }[] = [];
-          for (const [name, n] of prevCounts) {
-            const d = n - (curCounts.get(name) ?? 0);
-            if (d > 0) out.push({ name, count: d });
-          }
-          for (const [name, n] of curCounts) {
-            const d = n - (prevCounts.get(name) ?? 0);
-            if (d > 0) into.push({ name, count: d });
-          }
-          const swapped = Math.max(
-            out.reduce((a, c) => a + c.count, 0),
-            into.reduce((a, c) => a + c.count, 0),
-          );
-          const colorChanged = mainColors(prev.colors) !== mainColors(cur.colors);
-          const major = swapped >= 6 || colorChanged;
-          const majorReason = major
-            ? [
-                swapped >= 6 ? `入れ替え${swapped}枚` : "",
-                colorChanged ? `主色 ${prev.colors || "?"}→${cur.colors || "?"}` : "",
-              ]
-                .filter(Boolean)
-                .join("、")
-            : "";
-          diffs.push({ from: prev.index, to: cur.index, out, into, swapped, major, majorReason });
-        }
-
-        const multi = decks.length > 1;
-        const summaryLines = multi
-          ? usage.map(
-              (u) => `デッキ${u.index}: ${u.wins}勝${u.losses}敗（${u.wins + u.losses}試合）`,
-            )
-          : [];
-        const diffLines: string[] = [];
-        if (multi) {
-          for (const d of diffs) {
-            diffLines.push(
-              d.swapped === 0
-                ? `デッキ${d.from}→${d.to}: 入れ替えなし`
-                : `デッキ${d.from}→${d.to}: out ${fmtDiffCards(d.out)} / in ${fmtDiffCards(d.into)}`,
-            );
-            if (d.major) {
-              diffLines.push(`大幅な組み直し: デッキ${d.from}→${d.to}（${d.majorReason}）。敗因はデッキごとに帰属させること`);
-            }
-          }
-        }
-
-        const bundle: DraftBundle = {
-          record: `${wins}勝${losses}敗`,
-          format,
-          colors,
-          provisional,
-          defaultMainDeckIndex:
-            lastDeckIndex !== null && decks.some((d) => d.index === lastDeckIndex)
-              ? lastDeckIndex
-              : (decks[decks.length - 1]?.index ?? 0),
-          decks,
-          usage,
-          diffs,
-          summaryLines,
-          diffLines,
-          picklogText,
-          pickCount,
-        };
-        await db
-          .insert(schema.draftCache)
-          .values({ draftId, picklogText, pickCount, bundleJson: JSON.stringify(bundle) })
-          .onConflictDoUpdate({
-            target: schema.draftCache.draftId,
-            set: { picklogText, pickCount, bundleJson: JSON.stringify(bundle), fetchedAt: new Date() },
-          });
-        return respond(bundle, false);
+        const result = await loadDraftBundleShared(ctx, draftId);
+        if ("error" in result) return fail(result.error + retryGuide);
+        return respond(result.bundle, result.cached);
       } catch (e) {
         const now = new Intl.DateTimeFormat("ja-JP", {
           timeZone: "Asia/Tokyo",
@@ -634,12 +728,15 @@ export const Actions = {
               : e.status === 403 || e.status === 429
                 ? "17Lands側で接続が制限されています。時間をおいてから再試行してください（自動リトライはしていません）。"
                 : "17Landsから取得できませんでした。";
-          return fail(`${hint}（${e.message}、${now}）${retryGuide}`);
+          return fail(
+            `${hint}取得済みの部分は保存されているため、再試行時は不足分だけを取得します。（${e.message}、${now}）${retryGuide}`,
+          );
         }
         return fail(`取得中にエラーが起きました（${now}）。${retryGuide}`);
       }
     },
   }),
+
 
   saveReview: defineAction({
     description: "デッキリスト・勝敗・ピックログを新しいレビューとして履歴に保存する。",
