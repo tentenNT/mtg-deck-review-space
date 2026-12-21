@@ -83,19 +83,29 @@ async function ensureSeed(ctx: Ctx): Promise<void> {
   const db = ctx.db<typeof schema>();
   const rows = await db.select().from(schema.meta).where(eq(schema.meta.key, "seeded_v1"));
   if (rows.length === 0) {
-    await db.batch([
-      db.insert(schema.reviews).values({
-        deckText: SEED_DECK,
-        record: "2勝3敗",
-        picklogText: SEED_PICKLOG,
-        pickFlags: SEED_PICK_FLAGS,
-        pickReview: SEED_PICK_REVIEW,
-        judgment: SEED_JUDGMENT,
-        reviewDate: "2026-12-20",
-      }),
-      db.insert(schema.meta).values({ key: "seeded_v1", value: "1" }),
-      db.insert(schema.meta).values({ key: "pick_migrated_v1", value: "1" }),
-    ]);
+    // 並行実行でも履歴が重複しないよう、シード済みマークをバッチの先頭に置く。
+    // バッチは原子的なので、敗れた側はマークの主キー競合で全体が失敗し、
+    // 履歴レコードも入らない。
+    try {
+      await db.batch([
+        db.insert(schema.meta).values({ key: "seeded_v1", value: "1" }),
+        db.insert(schema.reviews).values({
+          deckText: SEED_DECK,
+          record: "2勝3敗",
+          picklogText: SEED_PICKLOG,
+          pickFlags: SEED_PICK_FLAGS,
+          pickReview: SEED_PICK_REVIEW,
+          judgment: SEED_JUDGMENT,
+          reviewDate: "2026-12-20",
+        }),
+        db.insert(schema.meta).values({ key: "pick_migrated_v1", value: "1" }),
+      ]);
+    } catch (e) {
+      // 競合で負けた場合はマークが存在するので通常経路に戻る。
+      // マークが無ければ本来のエラーなので再スローする。
+      const again = await db.select().from(schema.meta).where(eq(schema.meta.key, "seeded_v1"));
+      if (again.length === 0) throw e;
+    }
     return;
   }
   await migratePickData(ctx);
@@ -110,7 +120,12 @@ async function migratePickData(ctx: Ctx): Promise<void> {
   if (done.length > 0) return;
   const rows = await db.select().from(schema.reviews).orderBy(schema.reviews.id);
   const target = rows.find((r) => r.reviewDate === "2026-12-20" && r.record === "2勝3敗");
-  const mark = db.insert(schema.meta).values({ key: "pick_migrated_v1", value: "1" });
+  // 並行実行でも移行マークの競合でエラーにならないようにする。
+  // 更新自体は同じ値の上書きで冪等なので、両方が走っても結果は同じになる。
+  const mark = db
+    .insert(schema.meta)
+    .values({ key: "pick_migrated_v1", value: "1" })
+    .onConflictDoNothing();
   if (!target) {
     await mark;
     return;
