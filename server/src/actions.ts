@@ -716,6 +716,198 @@ function loadDraftBundleShared(ctx: Ctx, draftId: string): Promise<LoadResult> {
   return p;
 }
 
+// 自動判定: 判定パケットから判定文とピックレビューを生成する。
+// ドラフト＋デッキごとに1回だけ生成して保存し、同じURLの再入力では
+// 保存済みの判定を返す（再生成は force のときだけ）。
+const judgeOutputSchema = z.object({
+  judgment: z.string().min(100),
+  pickReview: z.string().min(100),
+});
+
+const judgeResponse = z.object({
+  ok: z.boolean(),
+  judgment: z.string(),
+  pickReview: z.string(),
+  cached: z.boolean(),
+  reviewId: z.number(),
+  error: z.string(),
+});
+type JudgeResult = z.infer<typeof judgeResponse>;
+
+const JUDGE_SYSTEM = `あなたはMTGリミテッド（ドラフト）のデッキレビュー担当です。与えられる判定パケットの数値と事実だけに基づいて判定してください。パケットに無いカード性能や数値を創作しないこと。カード名はパケット中の日本語名を使うこと。GIH差3pp未満は誤差の範囲として断定せず、サンプル数の小さい数値にはその旨を添えること。
+
+judgment（判定文）は次の構成で書くこと:
+- 総合評価: レター評価（A/B/C/D帯）と一文の要約
+- 項目別評価: カードパワー／カーブ／インタラクション／シナジー／マナ／フィニッシャー。各項目に評価と根拠（パケットの数値とトロフィー中央値との差）
+- 勝敗の切り分け: 構築の問題か、ピックの問題か、運か。複数デッキ使用時はデッキごとの戦績にも触れる
+- 組み直し案: サイドボードとの具体的な入替をカード名で示す。スプラッシュの是非はマナ源の数で判断する
+- 次回への持ち帰り: 次のドラフトで使える具体的なピック基準を3点まで
+
+pickReview（ピックレビュー）は次の構成で書くこと:
+- 結論: 除去不足などの主因が「提示の少なさ」か「流した判断」かを集計から切り分ける
+- 本当の失点: 旗立てピックを中心に、GIH差の大きいものから
+- 次回基準: 数値で示せる基準（2マナ生物の枚数、除去の目安、トリックの扱い、スプラッシュの条件）
+
+どちらも日本語で、簡潔に書くこと。`;
+
+function packetHashOf(packet: string): string {
+  let h = 0x811c9dc5;
+  for (let i = 0; i < packet.length; i++) {
+    h ^= packet.charCodeAt(i);
+    h = Math.imul(h, 0x01000193);
+  }
+  return (h >>> 0).toString(16).padStart(8, "0");
+}
+
+interface JudgeArgs {
+  draftId: string;
+  deckIndex: number;
+  packet: string;
+  deckText: string;
+  record: string;
+  picklogText: string;
+  pickFlags: string;
+  deckSummary: string;
+  diffSummary: string;
+  reviewDate: string;
+  force: boolean;
+}
+
+// 判定を履歴へ自動保存する。同じドラフト＋デッキの履歴は1件だけにし、
+// 再判定時はその判定文を更新する。
+async function ensureReviewForJudgment(
+  ctx: Ctx,
+  args: JudgeArgs,
+  judgment: string,
+  pickReview: string,
+): Promise<number> {
+  const db = ctx.db<typeof schema>();
+  const rows = await db
+    .select()
+    .from(schema.reviews)
+    .where(
+      and(
+        eq(schema.reviews.draftId, args.draftId),
+        eq(schema.reviews.deckIndex, args.deckIndex),
+      ),
+    );
+  const existing = rows[0];
+  if (existing) {
+    await db
+      .update(schema.reviews)
+      .set({ judgment, pickReview })
+      .where(eq(schema.reviews.id, existing.id));
+    return existing.id;
+  }
+  const [inserted] = await db
+    .insert(schema.reviews)
+    .values({
+      deckText: args.deckText,
+      record: args.record,
+      picklogText: args.picklogText,
+      pickFlags: args.pickFlags,
+      deckIndex: args.deckIndex,
+      draftId: args.draftId,
+      deckSummary: args.deckSummary,
+      diffSummary: args.diffSummary,
+      judgment,
+      pickReview,
+      reviewDate: args.reviewDate,
+    })
+    .returning();
+  if (!inserted) throw new Error("履歴の保存に失敗しました");
+  return inserted.id;
+}
+
+async function runJudge(ctx: Ctx, args: JudgeArgs): Promise<JudgeResult> {
+  const fail = (error: string): JudgeResult => ({
+    ok: false,
+    judgment: "",
+    pickReview: "",
+    cached: false,
+    reviewId: 0,
+    error,
+  });
+  const db = ctx.db<typeof schema>();
+  if (!args.force) {
+    const rows = await db
+      .select()
+      .from(schema.judgments)
+      .where(
+        and(
+          eq(schema.judgments.draftId, args.draftId),
+          eq(schema.judgments.deckIndex, args.deckIndex),
+        ),
+      );
+    const hit = rows[0];
+    if (hit && hit.judgment) {
+      const reviewId = await ensureReviewForJudgment(ctx, args, hit.judgment, hit.pickReview);
+      return {
+        ok: true,
+        judgment: hit.judgment,
+        pickReview: hit.pickReview,
+        cached: true,
+        reviewId,
+        error: "",
+      };
+    }
+  }
+  let out: z.infer<typeof judgeOutputSchema>;
+  try {
+    out = await ctx.inference.complete(args.packet, {
+      schema: judgeOutputSchema,
+      system: JUDGE_SYSTEM,
+      timeout_secs: 180,
+    });
+  } catch {
+    return fail("判定の生成に失敗しました。時間を置いて再試行してください。");
+  }
+  const values = {
+    draftId: args.draftId,
+    deckIndex: args.deckIndex,
+    packetHash: packetHashOf(args.packet),
+    judgment: out.judgment,
+    pickReview: out.pickReview,
+    createdAt: new Date(),
+  };
+  await db
+    .insert(schema.judgments)
+    .values(values)
+    .onConflictDoUpdate({
+      target: [schema.judgments.draftId, schema.judgments.deckIndex],
+      set: {
+        packetHash: values.packetHash,
+        judgment: values.judgment,
+        pickReview: values.pickReview,
+        createdAt: values.createdAt,
+      },
+    });
+  const reviewId = await ensureReviewForJudgment(ctx, args, out.judgment, out.pickReview);
+  ctx.invalidateQueries();
+  return {
+    ok: true,
+    judgment: out.judgment,
+    pickReview: out.pickReview,
+    cached: false,
+    reviewId,
+    error: "",
+  };
+}
+
+// 同じドラフト＋デッキへの同時判定は1回にまとめる（生成の重複を防ぐ）。
+const inFlightJudges = new Map<string, Promise<JudgeResult>>();
+
+function judgeShared(ctx: Ctx, args: JudgeArgs): Promise<JudgeResult> {
+  const key = `${args.draftId}:${args.deckIndex}`;
+  const existing = inFlightJudges.get(key);
+  if (existing) return existing;
+  const p = runJudge(ctx, args).finally(() => {
+    inFlightJudges.delete(key);
+  });
+  inFlightJudges.set(key, p);
+  return p;
+}
+
 export const Actions = {
   listReviews: defineAction({
     description: "保存済みレビューを新しい順に一覧する（初回は2026-12-20のサンプルを履歴第1号として入れる）。",
@@ -827,6 +1019,28 @@ export const Actions = {
     },
   }),
 
+
+  judgeDraft: defineAction({
+    description:
+      "判定パケットから判定文とピックレビューを自動生成する。ドラフト＋デッキごとに1回だけ生成して保存し、再入力では保存済みの判定を返す。判定は履歴へ自動保存される。",
+    request: z.object({
+      draftId: z.string().min(1).max(100),
+      deckIndex: z.number().int().min(0).max(99),
+      packet: z.string().min(1).max(20000),
+      deckText: z.string().trim().min(1).max(20000),
+      record: z.string().max(50).default(""),
+      picklogText: z.string().max(20000).default(""),
+      pickFlags: z.string().max(5000).default(""),
+      deckSummary: z.string().max(5000).default(""),
+      diffSummary: z.string().max(5000).default(""),
+      reviewDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
+      force: z.boolean().default(false),
+    }),
+    response: judgeResponse,
+    async handler(ctx, args): Promise<JudgeResult> {
+      return judgeShared(ctx, args);
+    },
+  }),
 
   saveReview: defineAction({
     description: "デッキリスト・勝敗・ピックログを新しいレビューとして履歴に保存する。",

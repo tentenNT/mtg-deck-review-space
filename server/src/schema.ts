@@ -1,4 +1,4 @@
-import { integer, sqliteTable, text } from "drizzle-orm/sqlite-core";
+import { integer, primaryKey, sqliteTable, text } from "drizzle-orm/sqlite-core";
 
 export const reviews = sqliteTable("reviews", {
   id: integer("id").primaryKey({ autoIncrement: true }),
@@ -13,6 +13,8 @@ export const reviews = sqliteTable("reviews", {
   judgment: text("judgment").notNull().default(""),
   // 主対象デッキの deck_index（URL取得時のみ。貼り付け経路は -1）。
   deckIndex: integer("deck_index").notNull().default(-1),
+  // 取得元ドラフトの draft_id（URL取得時のみ。自動保存の重複防止に使う）。
+  draftId: text("draft_id").notNull().default(""),
   // デッキ使用サマリー（1行1件）。単一デッキ・貼り付け経路では空。
   deckSummary: text("deck_summary").notNull().default(""),
   // 差分サマリー＋大幅組み直しフラグ（1行1件）。
@@ -23,6 +25,24 @@ export const reviews = sqliteTable("reviews", {
     .notNull()
     .$defaultFn(() => new Date()),
 });
+
+// 自動判定の保存先。ドラフト＋デッキごとに1件だけ保持し、同じURLを
+// 貼り直しても再生成しない（再判定は明示操作のときだけ）。
+export const judgments = sqliteTable(
+  "judgments",
+  {
+    draftId: text("draft_id").notNull(),
+    deckIndex: integer("deck_index").notNull(),
+    // 判定時点のパケットのハッシュ（参照用。再生成の条件には使わない）。
+    packetHash: text("packet_hash").notNull().default(""),
+    judgment: text("judgment").notNull().default(""),
+    pickReview: text("pick_review").notNull().default(""),
+    createdAt: integer("created_at", { mode: "timestamp_ms" })
+      .notNull()
+      .$defaultFn(() => new Date()),
+  },
+  (t) => [primaryKey({ columns: [t.draftId, t.deckIndex] })],
+);
 
 // 初期サンプルを一度だけ入れるための印。削除しても復活しない。
 export const meta = sqliteTable("meta", {
