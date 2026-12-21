@@ -444,13 +444,16 @@ function PickSection({ analysis: a }: { analysis: Analysis }) {
           <p className="text-sm">
             パック内GIH1位{" "}
             <span className="font-mono font-bold">
-              {pk.packTop}/{pk.total}回
+              {pk.packTop}/{pk.comparable}回
             </span>
             ・自色（{a.pair || "色不明"}）内1位{" "}
             <span className="font-mono font-bold">
-              {pk.inColorTop}/{pk.inColorTotal}回
+              {pk.inColorTop}/{pk.inColorComparable}回
             </span>
             ・旗<span className="font-mono font-bold">{pk.flags.length}件</span>
+            <span className="ml-2 text-xs text-[var(--dim)]">
+              （全{pk.total}ピック中、比較可能{pk.comparable}ピック）
+            </span>
           </p>
           <ul className="mt-2 list-disc space-y-1 pl-5 text-sm leading-relaxed">
             {pk.advice.map((line) => (
@@ -555,8 +558,9 @@ export function AnalysisView({ analysis: a }: { analysis: Analysis }) {
           role="alert"
           className="mt-4 rounded-[var(--radius)] border-2 border-[var(--danger)] px-3 py-2 text-sm font-bold text-[var(--danger)]"
         >
-          照合不可のカードがあります: {a.missing.join("、")}
-          。指標と判定パケットから除外されています。カード名の表記を確認してください（三点リーダ「...」と「. . .」の表記ゆれは自動で正規化します）。
+          照合不可のカードがあります（{a.missingCount}枚）: {a.missing.join("、")}
+          。初手確率は算出不可で、他の指標も照合済み{a.deckSize}枚（宣言{a.declaredSize}
+          枚）に対する部分値です。カード名の表記を確認してください（三点リーダ「...」と「. . .」の表記ゆれは自動で正規化します）。
         </p>
       )}
 
@@ -612,7 +616,11 @@ export function AnalysisView({ analysis: a }: { analysis: Analysis }) {
       </table>
       <p className="mt-2 text-sm">
         初手に2マナ生物がある確率{" "}
-        <span className="font-mono text-base font-bold">{fmt1(a.pOpen * 100)}%</span>
+        {a.pOpen === null ? (
+          <span className="font-bold text-[var(--danger)]">照合不可のため算出不可</span>
+        ) : (
+          <span className="font-mono text-base font-bold">{fmt1(a.pOpen * 100)}%</span>
+        )}
         <span className="ml-2 text-xs text-[var(--dim)]">
           環境平均GIH {fmt1(FORMAT_MEAN_GIH * 100)}%
         </span>

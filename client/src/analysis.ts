@@ -143,7 +143,12 @@ export interface Analysis {
   evasion: number;
   earlyPowerGe3: number;
   avgGih: number;
-  pOpen: number;
+  // 初手に2マナ生物がある確率。未照合カードがある場合は算出不可として null。
+  pOpen: number | null;
+  // 照合済み枚数（呪文＋土地）と、未照合を含む宣言枚数。
+  deckSize: number;
+  declaredSize: number;
+  missingCount: number;
   synergy: [string, number][];
   signposts: string[];
   haveSignposts: string[];
@@ -181,10 +186,14 @@ export interface PassedOwnRemoval {
 }
 
 export interface PickAnalysis {
+  // 照合できた全ピック数。
   total: number;
+  // 比較可能なピック数（基本土地を除く流したカードが1枚以上あるピック）。
+  comparable: number;
   packTop: number;
   inColorTop: number;
-  inColorTotal: number;
+  // 自色内で比較可能なピック数（自色の流したカードが1枚以上あるピック）。
+  inColorComparable: number;
   flags: PickFlag[];
   passedOwnRemoval: PassedOwnRemoval[];
   passedOwnRemovalScenes: number;
@@ -242,6 +251,7 @@ export function analyze(
   const spells: [string, number][] = [];
   let lands = 0;
   const missing: string[] = [];
+  let missingCount = 0;
   const landNames: Record<string, number> = {};
   for (const [name, n] of main) {
     if (name in BASICS) {
@@ -252,6 +262,7 @@ export function analyze(
     const r = resolve(name);
     if (r === undefined) {
       missing.push(name);
+      missingCount += n;
       continue;
     }
     const info = PRE.cards[r];
@@ -327,7 +338,15 @@ export function analyze(
   const avgGih = gihW ? gihSum / gihW : 0;
   const spellCount = spells.reduce((a, [, n]) => a + n, 0);
   const deckSize = spellCount + lands;
-  const pOpen = deckSize >= 7 ? 1 - comb(deckSize - twoDrop, 7) / comb(deckSize, 7) : 0;
+  const declaredSize = deckSize + missingCount;
+  // 未照合カードがあると実際のデッキ構成が分からないため、確率は算出不可とする。
+  // 縮んだ枚数で計算した値を完全なデッキの確率として出さない。
+  const pOpen =
+    missingCount > 0
+      ? null
+      : deckSize >= 7
+        ? 1 - comb(deckSize - twoDrop, 7) / comb(deckSize, 7)
+        : 0;
 
   const flags: string[] = [];
   if (tmpl && removal <= tmpl.removal - 2) flags.push(`除去不足: ${removal}枚 vs 中央値${tmpl.removal}`);
@@ -343,7 +362,7 @@ export function analyze(
     flags.push(
       `戦闘強制圧力不足: 序盤生物${earlyCreatures}（中央値${tmpl.early_creatures}）/ 回避${evasion}（中央値${tmpl.evasion}）`,
     );
-  if (missing.length) flags.push(`照合不可: ${missing.join(", ")}`);
+  if (missing.length) flags.push(`照合不可: ${missing.join(", ")}（${missingCount}枚）`);
 
   const have = new Set(spells.map(([nm]) => nm));
   const staples = Object.entries(incl)
@@ -401,6 +420,9 @@ export function analyze(
     earlyPowerGe3,
     avgGih,
     pOpen,
+    deckSize,
+    declaredSize,
+    missingCount,
     synergy: Object.entries(syn).sort((a, b) => b[1] - a[1]),
     signposts: sp.map(jaName),
     haveSignposts: sp.filter((s) => have.has(s)).map(jaName),
@@ -484,9 +506,10 @@ export function analyzePicks(text: string, pair: string, deckRemovalShort: boole
     [...(PRE.cards[name]?.colors ?? "")].every((c) => pairSet.has(c));
 
   let total = 0;
+  let comparable = 0;
   let packTop = 0;
   let inColorTop = 0;
-  let inColorTotal = 0;
+  let inColorComparable = 0;
   const flagged: PickFlag[] = [];
   const passedOwnRemoval: PassedOwnRemoval[] = [];
 
@@ -498,10 +521,16 @@ export function analyzePicks(text: string, pair: string, deckRemovalShort: boole
       .map((x) => resolve(x))
       .filter((r): r is string => r !== undefined && !BASIC_LANDS.has(r));
     total += 1;
-    if (passed.every((x) => gih(taken) >= gih(x))) packTop += 1;
-    if (inColor(taken)) {
-      inColorTotal += 1;
-      if (passed.filter(inColor).every((x) => gih(taken) >= gih(x))) inColorTop += 1;
+    // 比較対象がないピック（流したカードが空、または基本土地のみ）は
+    // 空虚に「1位」へ数えない。分母・分子とも比較可能なピックだけを対象にする。
+    const inColorPassed = passed.filter(inColor);
+    if (passed.length > 0) {
+      comparable += 1;
+      if (passed.every((x) => gih(taken) >= gih(x))) packTop += 1;
+    }
+    if (inColor(taken) && inColorPassed.length > 0) {
+      inColorComparable += 1;
+      if (inColorPassed.every((x) => gih(taken) >= gih(x))) inColorTop += 1;
     }
     // 流した自色除去は、環境平均GIH以上のものだけを「実質的な場面」として数える。
     for (const cand of passed) {
@@ -556,7 +585,7 @@ export function analyzePicks(text: string, pair: string, deckRemovalShort: boole
     );
   } else {
     advice.push(
-      `パック内GIH1位を${packTop}/${total}回、自色（${pair || "色不明"}）内1位を${inColorTop}/${inColorTotal}回取っています。`,
+      `パック内GIH1位を${packTop}/${comparable}回、自色（${pair || "色不明"}）内1位を${inColorTop}/${inColorComparable}回取っています（全${total}ピック中、比較可能${comparable}ピック）。`,
     );
     const removalHead = `自色除去（環境平均GIH${fmt1(FORMAT_MEAN_GIH * 100)}%以上）を流した場面は${scenes}件です。`;
     if (deckRemovalShort && scenes <= 3) {
@@ -588,9 +617,10 @@ export function analyzePicks(text: string, pair: string, deckRemovalShort: boole
 
   return {
     total,
+    comparable,
     packTop,
     inColorTop,
-    inColorTotal,
+    inColorComparable,
     flags,
     passedOwnRemoval,
     passedOwnRemovalScenes: scenes,
@@ -626,7 +656,11 @@ export function buildPacket(a: Analysis): string {
   L.push(
     `序盤生物(3マナ以下) ${fmtDiff(a.earlyCreatures, tmpl?.early_creatures)} / 回避能力 ${fmtDiff(a.evasion, tmpl?.evasion)} / パワー3以上の序盤生物 ${fmtDiff(a.earlyPowerGe3, tmpl?.early_power_ge3)}`,
   );
-  L.push(`初手に2マナ生物がある確率 ${fmt1(a.pOpen * 100)}%`);
+  L.push(
+    a.pOpen === null
+      ? `初手に2マナ生物がある確率 照合不可のため算出不可（未照合${a.missingCount}枚、照合済み${a.deckSize}枚／宣言${a.declaredSize}枚。指標は部分値）`
+      : `初手に2マナ生物がある確率 ${fmt1(a.pOpen * 100)}%`,
+  );
   L.push(
     `平均GIH ${fmt1(a.avgGih * 100)}%（環境${fmt1(PRE.format_mean_gih * 100)}% / トロフィー中央値 ${fmt1((tmpl?.avg_gih ?? 0) * 100)}%）`,
   );
@@ -664,7 +698,7 @@ export function buildPacket(a: Analysis): string {
     const pk = a.pick;
     pickLines.push("## ピック考慮（機械判定・一次選別）");
     pickLines.push(
-      `パック内GIH1位 ${pk.packTop}/${pk.total}、自色（${a.pair}）内1位 ${pk.inColorTop}/${pk.inColorTotal}`,
+      `パック内GIH1位 ${pk.packTop}/${pk.comparable}、自色（${a.pair}）内1位 ${pk.inColorTop}/${pk.inColorComparable}（全${pk.total}ピック中比較可能${pk.comparable}）`,
     );
     pickLines.push(
       `自色除去（環境平均GIH${fmt1(FORMAT_MEAN_GIH * 100)}%以上）を流した場面 ${pk.passedOwnRemovalScenes}件` +
