@@ -545,6 +545,10 @@ export function analyzePicks(text: string, pair: string, deckRemovalShort: boole
       inColorComparable += 1;
       if (inColorPassed.every((x) => gih(taken) >= gih(x))) inColorTop += 1;
     }
+    // 未照合を含むピックは、比較集計だけでなく後続のピック評価（流した自色除去の
+    // 集計と旗立て）からも除外する。一部だけ照合できた情報を根拠に評価・助言を
+    // 生成しないため、全分析項目で未照合の扱いを一貫させる。
+    if (hasUnresolvedPassed) continue;
     // 流した自色除去は、環境平均GIH以上のものだけを「実質的な場面」として数える。
     for (const cand of passed) {
       const info = PRE.cards[cand];

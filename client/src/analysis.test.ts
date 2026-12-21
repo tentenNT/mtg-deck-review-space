@@ -169,6 +169,25 @@ describe("analyzePicks: 比較対象がないピックを数えない（#3）", 
     expect(pk.inColorTop).toBe(1);
   });
 
+  test("未照合を含むピックは流した自色除去と旗立てにも反映されない", () => {
+    const pk = analyzePicks(
+      [
+        "P1P1 取: Dominion Supervisor",
+        "流: Plasma Cascade、Not A Real Card XYZ",
+        "P1P2 取: Dominion Supervisor",
+        "流: Plasma Cascade",
+      ].join("\n"),
+      "RG",
+      false,
+    );
+    expect(pk.total).toBe(2);
+    expect(pk.comparable).toBe(1);
+    // 未照合を含むP1P1は除外され、照合できたP1P2だけが集計と旗立てに反映される。
+    expect(pk.passedOwnRemoval.map((x) => x.label)).toEqual(["P1P2"]);
+    expect(pk.passedOwnRemovalScenes).toBe(1);
+    expect(pk.flags.map((f) => f.label)).toEqual(["P1P2"]);
+  });
+
   test("サンプルドらフトの集計が比較可能ベースになる", () => {
     const pk = analyzePicks(SAMPLE_PICKLOG, "RG", true);
     expect(pk.total).toBe(42);
