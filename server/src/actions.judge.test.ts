@@ -1,14 +1,17 @@
 // 自動判定の検証ハーネス: DBと推論を差し替えて Actions.judgeDraft を実コードで実行する。
+// フェイクDBは、judgments の主張（state遷移）と reviews の部分一意インデックス
+// （draft_id <> '' のときだけ (draft_id, deck_index) が一意）の意味まで再現する。
 import { describe, test, expect, beforeEach } from "bun:test";
 import { Actions } from "./actions";
 import * as schema from "./schema";
 
 const DRAFT_ID = "0123456789abcdef0123456789abcdef";
 
-// ---- フェイクDB（judgments と reviews の select/insert/update） ----
+// ---- フェイクDB ----
 type JudgmentRow = {
   draftId: string;
   deckIndex: number;
+  state: string;
   packetHash: string;
   judgment: string;
   pickReview: string;
@@ -27,6 +30,14 @@ let judgments = new Map<string, JudgmentRow>();
 let reviews: ReviewRow[] = [];
 let nextReviewId = 1;
 
+const COLUMN_TO_FIELD: Record<string, string> = {
+  draft_id: "draftId",
+  deck_index: "deckIndex",
+  state: "state",
+  created_at: "createdAt",
+  id: "id",
+};
+
 function extractEqPairs(cond: any): Record<string, unknown> {
   const pairs: Record<string, unknown> = {};
   const walk = (node: any) => {
@@ -41,6 +52,21 @@ function extractEqPairs(cond: any): Record<string, unknown> {
   return pairs;
 }
 
+function matches(row: Record<string, any>, pairs: Record<string, unknown>): boolean {
+  for (const [col, value] of Object.entries(pairs)) {
+    const field = COLUMN_TO_FIELD[col];
+    if (!field) continue;
+    const actual = row[field];
+    if (actual instanceof Date || value instanceof Date) {
+      if (!(actual instanceof Date) || !(value instanceof Date)) return false;
+      if (actual.getTime() !== value.getTime()) return false;
+    } else if (actual !== value) {
+      return false;
+    }
+  }
+  return true;
+}
+
 function fakeDb() {
   return {
     select: () => ({
@@ -48,15 +74,12 @@ function fakeDb() {
         where: (cond: any) => {
           const m = extractEqPairs(cond);
           if (table === schema.judgments) {
-            const hit = judgments.get(`${m.draft_id}:${m.deck_index}`);
-            return Promise.resolve(hit ? [{ ...hit }] : []);
+            return Promise.resolve(
+              [...judgments.values()].filter((r) => matches(r, m)).map((r) => ({ ...r })),
+            );
           }
           if (table === schema.reviews) {
-            return Promise.resolve(
-              reviews
-                .filter((r) => r.draftId === m.draft_id && r.deckIndex === m.deck_index)
-                .map((r) => ({ ...r })),
-            );
+            return Promise.resolve(reviews.filter((r) => matches(r, m)).map((r) => ({ ...r })));
           }
           return Promise.resolve([]);
         },
@@ -72,30 +95,72 @@ function fakeDb() {
           }
           return Promise.resolve([]);
         },
-        onConflictDoUpdate: (conflict: any) => {
-          if (table === schema.judgments) {
-            const key = `${v.draftId}:${v.deckIndex}`;
-            const existing = judgments.get(key);
-            judgments.set(
-              key,
-              existing ? { ...existing, ...conflict.set } : { ...v },
-            );
-          }
-          return Promise.resolve([]);
-        },
+        onConflictDoNothing: () => ({
+          returning: () => {
+            if (table === schema.judgments) {
+              const key = `${v.draftId}:${v.deckIndex}`;
+              if (judgments.has(key)) return Promise.resolve([]);
+              judgments.set(key, { ...v });
+              return Promise.resolve([{ ...v }]);
+            }
+            return Promise.resolve([]);
+          },
+        }),
+        onConflictDoUpdate: (conflict: any) => ({
+          returning: () => {
+            if (table === schema.reviews) {
+              // 部分一意インデックス: draft_id <> '' のときだけ競合する
+              const existing =
+                v.draftId !== ""
+                  ? reviews.find((r) => r.draftId === v.draftId && r.deckIndex === v.deckIndex)
+                  : undefined;
+              if (existing) {
+                Object.assign(existing, conflict.set);
+                return Promise.resolve([{ ...existing }]);
+              }
+              const row: ReviewRow = { id: nextReviewId++, ...v };
+              reviews.push(row);
+              return Promise.resolve([{ ...row }]);
+            }
+            return Promise.resolve([]);
+          },
+        }),
       }),
     }),
     update: (table: unknown) => ({
       set: (v: any) => ({
         where: (cond: any) => {
           const m = extractEqPairs(cond);
-          if (table === schema.reviews) {
-            const row = reviews.find((r) => r.id === m.id);
-            if (row) Object.assign(row, v);
-          }
-          return Promise.resolve([]);
+          const apply = (): any[] => {
+            const out: any[] = [];
+            if (table === schema.judgments) {
+              for (const row of judgments.values()) {
+                if (matches(row, m)) { Object.assign(row, v); out.push({ ...row }); }
+              }
+            } else if (table === schema.reviews) {
+              for (const row of reviews) {
+                if (matches(row, m)) { Object.assign(row, v); out.push({ ...row }); }
+              }
+            }
+            return out;
+          };
+          return {
+            returning: () => Promise.resolve(apply()),
+            then: (resolve: (x: any[]) => void) => resolve(apply()),
+          };
         },
       }),
+    }),
+    delete: (table: unknown) => ({
+      where: (cond: any) => {
+        const m = extractEqPairs(cond);
+        if (table === schema.judgments) {
+          for (const [key, row] of judgments) {
+            if (matches(row, m)) judgments.delete(key);
+          }
+        }
+        return Promise.resolve([]);
+      },
     }),
   };
 }
@@ -103,12 +168,15 @@ function fakeDb() {
 // ---- フェイク推論 ----
 let inferenceCalls = 0;
 let inferenceFails = false;
-let inferenceGate: (() => void) | null = null;
+let inferenceRelease: (() => void) | null = null;
+let inferenceGated = false;
 
 const fakeInference = {
   complete: async () => {
     inferenceCalls += 1;
-    if (inferenceGate) await new Promise<void>((r) => { inferenceGate = r; });
+    if (inferenceGated) {
+      await new Promise<void>((r) => { inferenceRelease = r; });
+    }
     if (inferenceFails) throw new Error("inference failed");
     return {
       judgment: `判定文（生成${inferenceCalls}回目）。`.repeat(12),
@@ -149,7 +217,8 @@ describe("自動判定", () => {
     nextReviewId = 1;
     inferenceCalls = 0;
     inferenceFails = false;
-    inferenceGate = null;
+    inferenceRelease = null;
+    inferenceGated = false;
   });
 
   test("初回は生成して履歴へ自動保存する", async () => {
@@ -182,21 +251,77 @@ describe("自動判定", () => {
     expect(reviews[0]!.judgment).toBe(r2.judgment);
   });
 
-  test("同時実行は1回の生成にまとまる", async () => {
-    let release: (() => void) | null = null;
-    inferenceGate = () => {};
+  test("同一プロセス内の同時実行は1回の生成にまとまる", async () => {
+    inferenceGated = true;
     const p1 = judgeDraft(ctx, judgeArgs());
     const p2 = judgeDraft(ctx, judgeArgs());
-    // 推論が始まるまで待ってから解放する
-    await new Promise((r) => setTimeout(r, 10));
-    release = inferenceGate;
-    inferenceGate = null;
-    release?.();
+    await new Promise((r) => setTimeout(r, 20));
+    inferenceRelease?.();
     const [r1, r2] = await Promise.all([p1, p2]);
     expect(r1.ok).toBe(true);
     expect(r2.ok).toBe(true);
     expect(inferenceCalls).toBe(1);
     expect(reviews.length).toBe(1);
+  });
+
+  test("別ワーカー（別モジュール）の同時実行でも推論は1回、履歴は1件", async () => {
+    // 同一モジュールの in-flight 共有を避けるため、別モジュールとして読み直す。
+    // DBと推論は共有するので、DB主張だけが排他を担う。
+    const modB = await import("./actions?workerB" as any);
+    const judgeDraftB = (modB as any).Actions.judgeDraft.handler as typeof judgeDraft;
+    inferenceGated = true;
+    const pA = judgeDraft(ctx, judgeArgs());
+    const pB = judgeDraftB(ctx, judgeArgs());
+    await new Promise((r) => setTimeout(r, 50));
+    inferenceRelease?.();
+    const [rA, rB] = await Promise.all([pA, pB]);
+    expect(rA.ok).toBe(true);
+    expect(rB.ok).toBe(true);
+    expect(inferenceCalls).toBe(1);
+    expect(judgments.size).toBe(1);
+    expect(reviews.length).toBe(1);
+    expect([rA.cached, rB.cached].sort()).toEqual([false, true]);
+    expect(rA.judgment).toBe(rB.judgment);
+  });
+
+  test("生成中（新しい主張）の間は待って保存済みの判定を返す", async () => {
+    judgments.set(`${DRAFT_ID}:2`, {
+      draftId: DRAFT_ID,
+      deckIndex: 2,
+      state: "generating",
+      packetHash: "",
+      judgment: "",
+      pickReview: "",
+      createdAt: new Date(),
+    });
+    setTimeout(() => {
+      const row = judgments.get(`${DRAFT_ID}:2`)!;
+      row.state = "done";
+      row.judgment = "他ワーカーの判定文。".repeat(12);
+      row.pickReview = "他ワーカーのピックレビュー。".repeat(12);
+    }, 300);
+    const r = await judgeDraft(ctx, judgeArgs());
+    expect(r.ok).toBe(true);
+    expect(r.cached).toBe(true);
+    expect(inferenceCalls).toBe(0);
+    expect(reviews.length).toBe(1);
+  });
+
+  test("古い生成中主張は引き継いで生成する", async () => {
+    judgments.set(`${DRAFT_ID}:2`, {
+      draftId: DRAFT_ID,
+      deckIndex: 2,
+      state: "generating",
+      packetHash: "",
+      judgment: "",
+      pickReview: "",
+      createdAt: new Date(Date.now() - 10 * 60 * 1000),
+    });
+    const r = await judgeDraft(ctx, judgeArgs());
+    expect(r.ok).toBe(true);
+    expect(r.cached).toBe(false);
+    expect(inferenceCalls).toBe(1);
+    expect(judgments.get(`${DRAFT_ID}:2`)!.state).toBe("done");
   });
 
   test("生成失敗時は保存せず、再試行で成功する", async () => {
@@ -210,6 +335,18 @@ describe("自動判定", () => {
     expect(r2.ok).toBe(true);
     expect(judgments.size).toBe(1);
     expect(reviews.length).toBe(1);
+  });
+
+  test("再判定の失敗では前の判定が残る", async () => {
+    const r1 = await judgeDraft(ctx, judgeArgs());
+    inferenceFails = true;
+    const r2 = await judgeDraft(ctx, judgeArgs({ force: true }));
+    expect(r2.ok).toBe(false);
+    inferenceFails = false;
+    const r3 = await judgeDraft(ctx, judgeArgs());
+    expect(r3.cached).toBe(true);
+    expect(r3.judgment).toBe(r1.judgment);
+    expect(inferenceCalls).toBe(2);
   });
 
   test("デッキが違えば別に判定し、履歴も別件になる", async () => {

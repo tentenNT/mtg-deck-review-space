@@ -3,7 +3,7 @@
 // 403・429では即停止）と、レビュー履歴の保存・取得を担う。
 // アカウント系IDと試合中の詳細は保存も返却もしない。
 import { defineAction, z, type ActionsModule, type Ctx } from "@hatch/space-sdk";
-import { and, desc, eq, isNull } from "drizzle-orm";
+import { and, desc, eq, isNull, sql } from "drizzle-orm";
 import * as schema from "./schema";
 import { SEED_PICK_FLAGS, SEED_PICK_REVIEW, SEED_PICKLOG } from "./seedPick";
 
@@ -773,8 +773,9 @@ interface JudgeArgs {
   force: boolean;
 }
 
-// 判定を履歴へ自動保存する。同じドラフト＋デッキの履歴は1件だけにし、
-// 再判定時はその判定文を更新する。
+// 判定を履歴へ自動保存する。同じドラフト＋デッキの履歴が1件だけになることは、
+// reviews の部分一意インデックス（draft_id <> ''）がDB側で保証する。
+// 競合時は制約違反で失敗させず、既存行の判定文を更新してその行を返す（UPSERT）。
 async function ensureReviewForJudgment(
   ctx: Ctx,
   args: JudgeArgs,
@@ -782,24 +783,7 @@ async function ensureReviewForJudgment(
   pickReview: string,
 ): Promise<number> {
   const db = ctx.db<typeof schema>();
-  const rows = await db
-    .select()
-    .from(schema.reviews)
-    .where(
-      and(
-        eq(schema.reviews.draftId, args.draftId),
-        eq(schema.reviews.deckIndex, args.deckIndex),
-      ),
-    );
-  const existing = rows[0];
-  if (existing) {
-    await db
-      .update(schema.reviews)
-      .set({ judgment, pickReview })
-      .where(eq(schema.reviews.id, existing.id));
-    return existing.id;
-  }
-  const [inserted] = await db
+  const [row] = await db
     .insert(schema.reviews)
     .values({
       deckText: args.deckText,
@@ -814,9 +798,83 @@ async function ensureReviewForJudgment(
       pickReview,
       reviewDate: args.reviewDate,
     })
+    .onConflictDoUpdate({
+      target: [schema.reviews.draftId, schema.reviews.deckIndex],
+      targetWhere: sql`${schema.reviews.draftId} <> ''`,
+      set: { judgment, pickReview },
+    })
     .returning();
-  if (!inserted) throw new Error("履歴の保存に失敗しました");
-  return inserted.id;
+  if (!row) throw new Error("履歴の保存に失敗しました");
+  return row.id;
+}
+
+// 生成の排他はDB側の主張（judgments.state）で行う。複数ワーカーから同時に
+// 呼ばれても、主張を取れた1つだけが推論を実行する。主張が古くなった
+// （生成側が落ちた等）場合は引き継ぐ。待つ側は生成完了まで待って保存済みを返す。
+const CLAIM_TTL_MS = 5 * 60 * 1000;
+const WAIT_DEADLINE_MS = 150 * 1000;
+
+type JudgmentRow = typeof schema.judgments.$inferSelect;
+
+async function readJudgment(
+  ctx: Ctx,
+  draftId: string,
+  deckIndex: number,
+): Promise<JudgmentRow | undefined> {
+  const db = ctx.db<typeof schema>();
+  const rows = await db
+    .select()
+    .from(schema.judgments)
+    .where(
+      and(eq(schema.judgments.draftId, draftId), eq(schema.judgments.deckIndex, deckIndex)),
+    );
+  return rows[0];
+}
+
+// 主張を取る。取れたら { claimTime, hadJudgment } を返し、取れなければ null。
+// hadJudgment は、主張前に生成済みの判定があったか（失敗時の復旧方法が変わる）。
+async function tryClaimJudgment(
+  ctx: Ctx,
+  args: JudgeArgs,
+  row: JudgmentRow | undefined,
+): Promise<{ claimTime: Date; hadJudgment: boolean } | null> {
+  const db = ctx.db<typeof schema>();
+  const claimTime = new Date();
+  if (!row) {
+    const inserted = await db
+      .insert(schema.judgments)
+      .values({
+        draftId: args.draftId,
+        deckIndex: args.deckIndex,
+        state: "generating",
+        packetHash: packetHashOf(args.packet),
+        judgment: "",
+        pickReview: "",
+        createdAt: claimTime,
+      })
+      .onConflictDoNothing()
+      .returning();
+    return inserted.length > 0 ? { claimTime, hadJudgment: false } : null;
+  }
+  const staleGenerating =
+    row.state === "generating" && Date.now() - row.createdAt.getTime() > CLAIM_TTL_MS;
+  if (row.state !== "done" && !staleGenerating) return null;
+  // 読み取った状態・時刻と一致する場合だけ主張へ移す（条件付き更新）。
+  const updated = await db
+    .update(schema.judgments)
+    .set({ state: "generating", createdAt: claimTime })
+    .where(
+      and(
+        eq(schema.judgments.draftId, args.draftId),
+        eq(schema.judgments.deckIndex, args.deckIndex),
+        eq(schema.judgments.state, row.state),
+        eq(schema.judgments.createdAt, row.createdAt),
+      ),
+    )
+    .returning();
+  return updated.length > 0
+    ? { claimTime, hadJudgment: row.judgment !== "" }
+    : null;
 }
 
 async function runJudge(ctx: Ctx, args: JudgeArgs): Promise<JudgeResult> {
@@ -829,72 +887,95 @@ async function runJudge(ctx: Ctx, args: JudgeArgs): Promise<JudgeResult> {
     error,
   });
   const db = ctx.db<typeof schema>();
-  if (!args.force) {
-    const rows = await db
-      .select()
-      .from(schema.judgments)
-      .where(
-        and(
-          eq(schema.judgments.draftId, args.draftId),
-          eq(schema.judgments.deckIndex, args.deckIndex),
-        ),
-      );
-    const hit = rows[0];
-    if (hit && hit.judgment) {
-      const reviewId = await ensureReviewForJudgment(ctx, args, hit.judgment, hit.pickReview);
+  const deadline = Date.now() + WAIT_DEADLINE_MS;
+  while (true) {
+    const row = await readJudgment(ctx, args.draftId, args.deckIndex);
+    if (row && row.state === "done" && row.judgment && !args.force) {
+      const reviewId = await ensureReviewForJudgment(ctx, args, row.judgment, row.pickReview);
       return {
         ok: true,
-        judgment: hit.judgment,
-        pickReview: hit.pickReview,
+        judgment: row.judgment,
+        pickReview: row.pickReview,
         cached: true,
         reviewId,
         error: "",
       };
     }
+    const claim = await tryClaimJudgment(ctx, args, row);
+    if (claim) {
+      let out: z.infer<typeof judgeOutputSchema>;
+      try {
+        out = await ctx.inference.complete(args.packet, {
+          schema: judgeOutputSchema,
+          system: JUDGE_SYSTEM,
+          timeout_secs: 180,
+        });
+      } catch {
+        // 主張を解放する。生成済みの判定があった場合はそれを残す。
+        if (claim.hadJudgment) {
+          await db
+            .update(schema.judgments)
+            .set({ state: "done" })
+            .where(
+              and(
+                eq(schema.judgments.draftId, args.draftId),
+                eq(schema.judgments.deckIndex, args.deckIndex),
+                eq(schema.judgments.state, "generating"),
+                eq(schema.judgments.createdAt, claim.claimTime),
+              ),
+            );
+        } else {
+          await db
+            .delete(schema.judgments)
+            .where(
+              and(
+                eq(schema.judgments.draftId, args.draftId),
+                eq(schema.judgments.deckIndex, args.deckIndex),
+                eq(schema.judgments.state, "generating"),
+                eq(schema.judgments.createdAt, claim.claimTime),
+              ),
+            );
+        }
+        return fail("判定の生成に失敗しました。時間を置いて再試行してください。");
+      }
+      await db
+        .update(schema.judgments)
+        .set({
+          state: "done",
+          packetHash: packetHashOf(args.packet),
+          judgment: out.judgment,
+          pickReview: out.pickReview,
+          createdAt: new Date(),
+        })
+        .where(
+          and(
+            eq(schema.judgments.draftId, args.draftId),
+            eq(schema.judgments.deckIndex, args.deckIndex),
+            eq(schema.judgments.state, "generating"),
+            eq(schema.judgments.createdAt, claim.claimTime),
+          ),
+        );
+      const reviewId = await ensureReviewForJudgment(ctx, args, out.judgment, out.pickReview);
+      ctx.invalidateQueries();
+      return {
+        ok: true,
+        judgment: out.judgment,
+        pickReview: out.pickReview,
+        cached: false,
+        reviewId,
+        error: "",
+      };
+    }
+    // 別ワーカーが生成中。完了を待って保存済みの判定を返す。
+    if (Date.now() > deadline) {
+      return fail("判定中です。少し待ってから再試行してください。");
+    }
+    await new Promise((r) => setTimeout(r, 1000));
   }
-  let out: z.infer<typeof judgeOutputSchema>;
-  try {
-    out = await ctx.inference.complete(args.packet, {
-      schema: judgeOutputSchema,
-      system: JUDGE_SYSTEM,
-      timeout_secs: 180,
-    });
-  } catch {
-    return fail("判定の生成に失敗しました。時間を置いて再試行してください。");
-  }
-  const values = {
-    draftId: args.draftId,
-    deckIndex: args.deckIndex,
-    packetHash: packetHashOf(args.packet),
-    judgment: out.judgment,
-    pickReview: out.pickReview,
-    createdAt: new Date(),
-  };
-  await db
-    .insert(schema.judgments)
-    .values(values)
-    .onConflictDoUpdate({
-      target: [schema.judgments.draftId, schema.judgments.deckIndex],
-      set: {
-        packetHash: values.packetHash,
-        judgment: values.judgment,
-        pickReview: values.pickReview,
-        createdAt: values.createdAt,
-      },
-    });
-  const reviewId = await ensureReviewForJudgment(ctx, args, out.judgment, out.pickReview);
-  ctx.invalidateQueries();
-  return {
-    ok: true,
-    judgment: out.judgment,
-    pickReview: out.pickReview,
-    cached: false,
-    reviewId,
-    error: "",
-  };
 }
 
-// 同じドラフト＋デッキへの同時判定は1回にまとめる（生成の重複を防ぐ）。
+// 同一プロセス内の同時判定は1回にまとめる高速経路。複数ワーカー間の排他は
+// 上のDB主張が担い、このMapはプロセス内に限られる。
 const inFlightJudges = new Map<string, Promise<JudgeResult>>();
 
 function judgeShared(ctx: Ctx, args: JudgeArgs): Promise<JudgeResult> {
