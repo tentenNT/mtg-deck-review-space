@@ -147,17 +147,27 @@ async function migratePickData(ctx: Ctx): Promise<void> {
 
 // ドラフト／デッキ／イベント結果URL、またはdraft_id単体からdraft_idを抽出する。
 // デッキURL（/deck/<id>/<n>）ではdeck_indexも取り、主対象として優先する。
-function extractDraftRef(text: string): { draftId: string; deckIndex: number | null } | null {
+function extractDraftRef(
+  text: string,
+): { draftId: string; deckIndex: number | null; mock: boolean } | null {
   const t = text.trim();
+  const mockM = t.match(/\/site_draft_replay\/([0-9a-fA-F]{16,})/);
+  if (mockM?.[1]) return { draftId: mockM[1].toLowerCase(), deckIndex: null, mock: true };
+  // API形式（/data/site_draft_replay?draft_id=...）もモックとして認識する。
+  // 認識しないと draft_id= の汎用マッチで実ドラフト経路へ行ってしまう。
+  const mockApiM = t.includes("site_draft_replay")
+    ? t.match(/draft_id=([0-9a-fA-F]{16,})/)
+    : null;
+  if (mockApiM?.[1]) return { draftId: mockApiM[1].toLowerCase(), deckIndex: null, mock: true };
   const deckM = t.match(/\/deck\/([0-9a-fA-F]{16,})\/(\d+)/);
   if (deckM?.[1]) {
-    return { draftId: deckM[1].toLowerCase(), deckIndex: parseInt(deckM[2] ?? "0", 10) };
+    return { draftId: deckM[1].toLowerCase(), deckIndex: parseInt(deckM[2] ?? "0", 10), mock: false };
   }
   const m =
     t.match(/\/(?:draft|picks|details|deck)\/([0-9a-fA-F]{16,})/) ??
     t.match(/draft_id=([0-9a-fA-F]{16,})/);
-  if (m?.[1]) return { draftId: m[1].toLowerCase(), deckIndex: null };
-  if (/^[0-9a-fA-F]{16,}$/.test(t)) return { draftId: t.toLowerCase(), deckIndex: null };
+  if (m?.[1]) return { draftId: m[1].toLowerCase(), deckIndex: null, mock: false };
+  if (/^[0-9a-fA-F]{16,}$/.test(t)) return { draftId: t.toLowerCase(), deckIndex: null, mock: false };
   return null;
 }
 
@@ -206,6 +216,7 @@ type FetchDraftResult = z.infer<typeof fetchDraftResponse>;
 // キャッシュに保存する整形済み一式。アカウント系IDと試合内詳細
 // （drawn_cards、opening_hand、mulligan_hands等）は含めない。
 interface DraftBundle {
+  kind?: "real";
   record: string;
   format: string;
   colors: string;
@@ -235,6 +246,7 @@ interface EventPart {
 }
 
 interface PartialBundle {
+  kind?: "real";
   partial: true;
   event?: EventPart;
   decks: DraftBundle["decks"];
@@ -244,13 +256,106 @@ interface PartialBundle {
 
 type LoadResult = { bundle: DraftBundle; cached: boolean } | { error: string };
 
+// 実ドラフトとモックドラフトは同じ draft_cache テーブルを draft_id キーで使うため、
+// バンドルJSON内の種別で区別し、相手種別のキャッシュを上書き・取り込みしない。
+// 種別が判定できない壊れたキャッシュは null（自己回復のため上書き可）とする。
+type BundleKind = "real" | "mock";
+
+function bundleKindOfJson(
+  bundleJson: string | null | undefined,
+  picklogText?: string | null,
+): BundleKind | null {
+  if (!bundleJson) {
+    // bundle_json の無い旧形式レコードでピックログだけあるものは実ドラフトの旧キャッシュ。
+    return picklogText ? "real" : null;
+  }
+  try {
+    const parsed = JSON.parse(bundleJson) as Record<string, unknown>;
+    if (parsed.mock === true || parsed.kind === "mock") return "mock";
+    if (parsed.partial === true || parsed.kind === "real" || Array.isArray(parsed.decks)) {
+      return "real";
+    }
+  } catch {
+    // 壊れたキャッシュは種別不明として扱う
+  }
+  return null;
+}
+
+class BundleKindConflictError extends Error {}
+
+const REAL_KIND_CONFLICT_MSG =
+  "このdraft_idはモックドラフトとしてキャッシュされています。実ドラフトとして取得できません。「モックドラフト」タブで開いてください。";
+const MOCK_KIND_CONFLICT_MSG =
+  "このdraft_idは実ドラフトとしてキャッシュされています。モックドラフトとして取得できません。「レビュー作成」タブで開いてください。";
+
+// 完成バンドルの書き込み。読み取り時点の bundle_json と一致する場合だけ更新する
+// 条件付き更新（CAS）で行い、相手種別のキャッシュがある場合は上書きしない。
+type WriteOutcome =
+  | { status: "written" }
+  | { status: "kind-conflict" }
+  | { status: "exists"; bundleJson: string };
+
+async function writeBundleCas(
+  ctx: Ctx,
+  draftId: string,
+  bundleJson: string,
+  picklogText: string,
+  pickCount: number,
+  kind: BundleKind,
+): Promise<WriteOutcome> {
+  const db = ctx.db<typeof schema>();
+  for (let attempt = 0; attempt < 3; attempt++) {
+    const rows = await db
+      .select()
+      .from(schema.draftCache)
+      .where(eq(schema.draftCache.draftId, draftId));
+    const row = rows[0];
+    if (!row) {
+      const inserted = await db
+        .insert(schema.draftCache)
+        .values({ draftId, picklogText, pickCount, bundleJson, fetchedAt: new Date() })
+        .onConflictDoNothing()
+        .returning();
+      if (inserted.length) return { status: "written" };
+      continue; // 先に別ワーカーが書いた。読み直す
+    }
+    const existingKind = bundleKindOfJson(row.bundleJson, row.picklogText);
+    if (existingKind && existingKind !== kind) return { status: "kind-conflict" };
+    const expectedBundleJson: string | null = row.bundleJson;
+    const updated = await db
+      .update(schema.draftCache)
+      .set({ picklogText, pickCount, bundleJson, fetchedAt: new Date() })
+      .where(
+        and(
+          eq(schema.draftCache.draftId, draftId),
+          expectedBundleJson === null
+            ? isNull(schema.draftCache.bundleJson)
+            : eq(schema.draftCache.bundleJson, expectedBundleJson),
+        ),
+      )
+      .returning();
+    if (updated.length) return { status: "written" };
+    // 保存値が変わっていた。読み直して種別を確認し直す
+  }
+  const rows = await db
+    .select()
+    .from(schema.draftCache)
+    .where(eq(schema.draftCache.draftId, draftId));
+  const row = rows[0];
+  const existingKind = bundleKindOfJson(row?.bundleJson, row?.picklogText);
+  if (existingKind && existingKind !== kind) return { status: "kind-conflict" };
+  return { status: "exists", bundleJson: row?.bundleJson ?? "" };
+}
+
 function parseCachedBundle(bundleJson: string | null | undefined): {
   complete?: DraftBundle;
   partial?: PartialBundle;
+  mock?: boolean;
 } {
   if (!bundleJson) return {};
   try {
     const parsed = JSON.parse(bundleJson) as Record<string, unknown>;
+    if (parsed.mock === true || parsed.kind === "mock") return { mock: true };
     if (parsed.partial === true) {
       return { partial: parsed as unknown as PartialBundle };
     }
@@ -285,9 +390,11 @@ async function savePartial(
       .where(eq(schema.draftCache.draftId, draftId));
     const row = rows[0];
     const current = parseCachedBundle(row?.bundleJson);
+    if (current.mock) throw new BundleKindConflictError(REAL_KIND_CONFLICT_MSG);
     if (current.complete) return current.complete;
 
     const merged: PartialBundle = {
+      kind: "real",
       partial: true,
       decks: partial.decks,
       picklogText: partial.picklogText,
@@ -461,6 +568,13 @@ function deckTextFromJson(data: Record<string, unknown>): { text: string; mainCo
   return { text: lines.join("\n") + "\n", mainCounts };
 }
 
+// デッキリストのメインデッキ枚数を数える（判定の40枚下限チェック用）。
+export function mainCardCount(deckText: string): number {
+  let total = 0;
+  for (const n of mainCountsFromDeckText(deckText).values()) total += n;
+  return total;
+}
+
 function mainCountsFromDeckText(text: string): Map<string, number> {
   const counts = new Map<string, number>();
   let inSide = false;
@@ -510,6 +624,15 @@ function mainColors(colors: string): string {
 // 途中で失敗しても再実行時は不足分だけを取得する。応答に使うのは完成した
 // バンドルだけ（部分バンドルは返さない）。
 async function loadDraftBundle(ctx: Ctx, draftId: string): Promise<LoadResult> {
+  try {
+    return await loadDraftBundleInner(ctx, draftId);
+  } catch (e) {
+    if (e instanceof BundleKindConflictError) return { error: REAL_KIND_CONFLICT_MSG };
+    throw e;
+  }
+}
+
+async function loadDraftBundleInner(ctx: Ctx, draftId: string): Promise<LoadResult> {
   const db = ctx.db<typeof schema>();
   const cachedRows = await db
     .select()
@@ -517,6 +640,9 @@ async function loadDraftBundle(ctx: Ctx, draftId: string): Promise<LoadResult> {
     .where(eq(schema.draftCache.draftId, draftId));
   const cachedRow = cachedRows[0];
   const parsed = parseCachedBundle(cachedRow?.bundleJson);
+  // モックのキャッシュがある draft_id を実ドラフトとして取り込まない
+  // （ピックログ列の流用も含め、モックの内容を実バンドルへ混入させない）。
+  if (parsed.mock) return { error: REAL_KIND_CONFLICT_MSG };
   if (parsed.complete) return { bundle: parsed.complete, cached: true };
 
   const partial: PartialBundle = parsed.partial ?? {
@@ -670,6 +796,7 @@ async function loadDraftBundle(ctx: Ctx, draftId: string): Promise<LoadResult> {
   }
 
   const bundle: DraftBundle = {
+    kind: "real",
     record: `${event.wins}勝${event.losses}敗`,
     format: event.format,
     colors: event.colors,
@@ -693,13 +820,20 @@ async function loadDraftBundle(ctx: Ctx, draftId: string): Promise<LoadResult> {
     if (done) return { bundle: done, cached: true };
     return { bundle, cached: false };
   }
-  await db
-    .insert(schema.draftCache)
-    .values({ draftId, picklogText, pickCount, bundleJson: JSON.stringify(bundle) })
-    .onConflictDoUpdate({
-      target: schema.draftCache.draftId,
-      set: { picklogText, pickCount, bundleJson: JSON.stringify(bundle), fetchedAt: new Date() },
-    });
+  const outcome = await writeBundleCas(
+    ctx,
+    draftId,
+    JSON.stringify(bundle),
+    picklogText,
+    pickCount,
+    "real",
+  );
+  if (outcome.status === "kind-conflict") return { error: REAL_KIND_CONFLICT_MSG };
+  if (outcome.status === "exists") {
+    const existing = parseCachedBundle(outcome.bundleJson).complete;
+    if (existing) return { bundle: existing, cached: true };
+    return { error: "キャッシュへの保存が競合しました。" };
+  }
   return { bundle, cached: false };
 }
 
@@ -715,6 +849,269 @@ function loadDraftBundleShared(ctx: Ctx, draftId: string): Promise<LoadResult> {
   inFlightBundles.set(draftId, p);
   return p;
 }
+
+// ---- モックドラフト ----
+// モックドラフト（site draft）には対戦結果も構築済みデッキも無い。
+// プール（ピックした42枚）とピックログを取得し、デッキは利用者が
+// デッキ構築UIで組む。取得は実ドラフトと同じくdraft_id単位でキャッシュする。
+
+export interface MockPoolCard {
+  index: number;
+  name: string;
+  image: string;
+}
+
+export interface MockBundle {
+  mock: true;
+  kind: "mock";
+  expansion: string;
+  pool: MockPoolCard[];
+  picklogText: string;
+  pickCount: number;
+  // Scryfall画像取得が両言語・全ページ完了したか。不完全なバンドルは
+  // 完成キャッシュとして固定せず、次回アクセス時にScryfallだけ再試行する。
+  imagesComplete: boolean;
+}
+
+type MockLoadResult = { bundle: MockBundle; cached: boolean } | { error: string };
+
+export interface ScryfallImagesResult {
+  images: Map<string, string>;
+  // 日本語版・英語版の両方が全ページ取得できた場合だけ true。
+  complete: boolean;
+}
+
+// Scryfallからカード画像URLの対応表を作る。日本語版を優先し、
+// 無いカードは英語版を使う（17Lands側の画像は使わない）。
+// 言語ごとに独立に失敗させる（日本語版の失敗で英語版まで止めない）。
+// 取得に失敗しても対応表は返し、complete=false で不完全であることを伝える。
+export async function fetchScryfallImages(
+  expansion: string,
+  fetchFn: typeof fetch = fetch,
+): Promise<ScryfallImagesResult> {
+  const images = new Map<string, string>();
+  // 両面カードは card_faces[] 側に image_uris があるため、そちらも読む。
+  const imageOf = (card: Record<string, unknown>): string => {
+    const top = asStr(asRecord(card.image_uris).normal).trim();
+    if (top) return top;
+    for (const faceRaw of asArray(card.card_faces)) {
+      const img = asStr(asRecord(asRecord(faceRaw).image_uris).normal).trim();
+      if (img) return img;
+    }
+    return "";
+  };
+  const fetchLang = async (lang: string): Promise<boolean> => {
+    try {
+      let url: string | null =
+        `https://api.scryfall.com/cards/search?q=${encodeURIComponent(`set:${expansion.toLowerCase()} lang:${lang}`)}&unique=cards`;
+      while (url) {
+        const res = await fetchFn(url, {
+          headers: {
+            Accept: "application/json",
+            "User-Agent": "MTGDeckReviewSpace/1.0 (personal deck review)",
+          },
+        });
+        if (!res.ok) return false;
+        const data = asRecord(await res.json());
+        for (const cardRaw of asArray(data.data)) {
+          const card = asRecord(cardRaw);
+          const name = asStr(card.name).trim();
+          const image = imageOf(card);
+          if (name && image && !images.has(name)) images.set(name, image);
+          // 両面カードの各面の名前でも引けるようにする（プール側の名前が面名の場合）。
+          for (const faceRaw of asArray(card.card_faces)) {
+            const face = asRecord(faceRaw);
+            const faceName = asStr(face.name).trim();
+            const faceImage = asStr(asRecord(face.image_uris).normal).trim() || image;
+            if (faceName && faceImage && !images.has(faceName)) images.set(faceName, faceImage);
+          }
+        }
+        if (data.has_more === true) {
+          url = asStr(data.next_page) || null;
+          if (!url) return false; // 続きがあるはずなのに次ページURLが無い＝不完全
+        } else {
+          url = null;
+        }
+      }
+      return true;
+    } catch {
+      return false;
+    }
+  };
+  const jaOk = await fetchLang("ja");
+  const enOk = await fetchLang("en");
+  return { images, complete: jaOk && enOk };
+}
+
+// モックドラフトJSONからプールとピックログを作る（純関数、テスト対象）。
+export function mockBundleFromJson(
+  data: unknown,
+  images: Map<string, string>,
+  imagesComplete = false,
+): MockBundle | null {
+  const root = asRecord(data);
+  const picksRaw = asArray(root.picks).map(asRecord);
+  if (!picksRaw.length) return null;
+  const picks = [...picksRaw].sort(
+    (a, b) => asNum(a.pack_number) - asNum(b.pack_number) || asNum(a.pick_number) - asNum(b.pick_number),
+  );
+  const pool: MockPoolCard[] = [];
+  for (const pick of picks) {
+    const name = asStr(asRecord(pick.pick).name).trim();
+    if (!name) continue;
+    pool.push({ index: pool.length, name, image: images.get(name) ?? "" });
+  }
+  if (!pool.length) return null;
+  const converted = picklogFromDraftJson(data);
+  return {
+    mock: true,
+    kind: "mock",
+    expansion: asStr(root.expansion),
+    pool,
+    picklogText: converted.picklogText,
+    pickCount: converted.pickCount,
+    imagesComplete,
+  };
+}
+
+// キャッシュ済みモックバンドルの形を検証する。不正な形なら null を返し、
+// キャッシュミスとして取得し直す（壊れたキャッシュを正常扱いで返し続けない）。
+// imagesComplete の無い旧形式バンドルは不完全として扱い、Scryfall再試行で回復させる。
+function parseMockBundle(json: string | null | undefined): MockBundle | null {
+  if (!json) return null;
+  try {
+    const parsed = JSON.parse(json) as Record<string, unknown>;
+    if (parsed.mock !== true && parsed.kind !== "mock") return null;
+    if (typeof parsed.expansion !== "string") return null;
+    if (typeof parsed.picklogText !== "string") return null;
+    if (
+      typeof parsed.pickCount !== "number" ||
+      !Number.isInteger(parsed.pickCount) ||
+      parsed.pickCount < 0
+    ) {
+      return null;
+    }
+    if (!Array.isArray(parsed.pool) || parsed.pool.length === 0) return null;
+    const seen = new Set<number>();
+    const pool: MockPoolCard[] = [];
+    for (const entry of parsed.pool) {
+      const card = asRecord(entry);
+      if (
+        typeof card.index !== "number" ||
+        !Number.isInteger(card.index) ||
+        card.index < 0 ||
+        seen.has(card.index)
+      ) {
+        return null;
+      }
+      if (typeof card.name !== "string" || !card.name.trim()) return null;
+      if (typeof card.image !== "string") return null;
+      seen.add(card.index);
+      pool.push({ index: card.index, name: card.name, image: card.image });
+    }
+    if (parsed.pickCount !== pool.length) return null;
+    return {
+      mock: true,
+      kind: "mock",
+      expansion: parsed.expansion,
+      pool,
+      picklogText: parsed.picklogText,
+      pickCount: parsed.pickCount,
+      imagesComplete: parsed.imagesComplete === true,
+    };
+  } catch {
+    return null;
+  }
+}
+
+async function loadMockBundle(ctx: Ctx, draftId: string): Promise<MockLoadResult> {
+  const db = ctx.db<typeof schema>();
+  const cachedRows = await db
+    .select()
+    .from(schema.draftCache)
+    .where(eq(schema.draftCache.draftId, draftId));
+  const cachedRow = cachedRows[0];
+  // 実ドラフトのキャッシュがある draft_id をモックで上書きしない。
+  if (bundleKindOfJson(cachedRow?.bundleJson, cachedRow?.picklogText) === "real") {
+    return { error: MOCK_KIND_CONFLICT_MSG };
+  }
+  const cached = parseMockBundle(cachedRow?.bundleJson);
+  if (cached) {
+    if (cached.imagesComplete) return { bundle: cached, cached: true };
+    // 画像取得が不完全なまま固定しない。17Landsへは再取得せず、
+    // Scryfallだけ再試行して画像を補う（拡張コードが無い場合は再試行できない）。
+    if (!cached.expansion) return { bundle: cached, cached: true };
+    const retried = await fetchScryfallImages(cached.expansion);
+    const pool = cached.pool.map((c) => ({
+      ...c,
+      // 完全取得できた場合は日本語優先で作り直した対応表を正とし、
+      // 不完全な場合は既存画像を残しつつ不足分を補う。
+      image: retried.complete
+        ? (retried.images.get(c.name) ?? "")
+        : (retried.images.get(c.name) ?? c.image),
+    }));
+    const updated: MockBundle = { ...cached, pool, imagesComplete: retried.complete };
+    const outcome = await writeBundleCas(
+      ctx,
+      draftId,
+      JSON.stringify(updated),
+      updated.picklogText,
+      updated.pickCount,
+      "mock",
+    );
+    if (outcome.status === "kind-conflict") return { error: MOCK_KIND_CONFLICT_MSG };
+    if (outcome.status === "exists") {
+      const existing = parseMockBundle(outcome.bundleJson);
+      if (existing) return { bundle: existing, cached: true };
+    }
+    return { bundle: updated, cached: true };
+  }
+
+  const json = await fetch17Json(`/data/site_draft_replay?draft_id=${draftId}`);
+  const expansion = asStr(asRecord(json).expansion);
+  const fetched = expansion
+    ? await fetchScryfallImages(expansion)
+    : { images: new Map<string, string>(), complete: false };
+  const bundle = mockBundleFromJson(json, fetched.images, fetched.complete);
+  if (!bundle) {
+    return { error: "モックドラフトのピックを読み取れませんでした。URLが正しいか確認してください。" };
+  }
+  const outcome = await writeBundleCas(
+    ctx,
+    draftId,
+    JSON.stringify(bundle),
+    bundle.picklogText,
+    bundle.pickCount,
+    "mock",
+  );
+  if (outcome.status === "kind-conflict") return { error: MOCK_KIND_CONFLICT_MSG };
+  if (outcome.status === "exists") {
+    const existing = parseMockBundle(outcome.bundleJson);
+    if (existing) return { bundle: existing, cached: true };
+    return { error: "キャッシュへの保存が競合しました。時間を置いて再試行してください。" };
+  }
+  return { bundle, cached: false };
+}
+
+const inFlightMockBundles = new Map<string, Promise<MockLoadResult>>();
+
+function loadMockBundleShared(ctx: Ctx, draftId: string): Promise<MockLoadResult> {
+  const existing = inFlightMockBundles.get(draftId);
+  if (existing) return existing;
+  const p = loadMockBundle(ctx, draftId).finally(() => {
+    inFlightMockBundles.delete(draftId);
+  });
+  inFlightMockBundles.set(draftId, p);
+  return p;
+}
+
+const basicsSchema = z.object({
+  W: z.number().int().min(0).max(40).default(0),
+  U: z.number().int().min(0).max(40).default(0),
+  B: z.number().int().min(0).max(40).default(0),
+  R: z.number().int().min(0).max(40).default(0),
+  G: z.number().int().min(0).max(40).default(0),
+});
 
 // 自動判定: 判定パケットから判定文とピックレビューを生成する。
 // ドラフト＋デッキごとに1回だけ生成して保存し、同じURLの再入力では
@@ -747,7 +1144,7 @@ const JUDGE_SYSTEM = `あなたはMTGリミテッド（ドラフト）のデッ�
 judgment（判定文）は次の構成で書くこと:
 - ## 総合評価: レター評価（A/B/C/D帯）と一文の要約。レター評価は太字にする
 - ## 項目別評価: カードパワー／カーブ／インタラクション／シナジー／マナ／フィニッシャーを表（項目・評価・根拠）で示す。根拠にはパケットの数値とトロフィー中央値との差を入れる
-- ## 勝敗の切り分け: 構築の問題か、ピックの問題か、運か。複数デッキ使用時はデッキごとの戦績にも触れる
+- ## 勝敗の切り分け: 構築の問題か、ピックの問題か、運か。複数デッキ使用時はデッキごとの戦績にも触れる。戦績がモックドラフト（対戦結果なし）の場合は、勝敗の切り分けは対象外としてその旨を一文で述べ、構築評価とピック評価に寄せる
 - ## 組み直し案: サイドボードとの具体的な入替をカード名で示す。スプラッシュの是非はマナ源の数で判断する
 - ## 次回への持ち帰り: 次のドラフトで使える具体的なピック基準を3点まで、番号付きリストで
 
@@ -1153,6 +1550,11 @@ export const Actions = {
             retryGuide,
         );
       }
+      if (ref.mock) {
+        return fail(
+          "これはモックドラフトのURLです。「モックドラフト」タブで取得してください。" + retryGuide,
+        );
+      }
       const { draftId, deckIndex: specifiedIndex } = ref;
       const respond = (bundle: DraftBundle, cached: boolean): FetchDraftResult => {
         const specified =
@@ -1205,6 +1607,135 @@ export const Actions = {
   }),
 
 
+  fetchMockDraft: defineAction({
+    description:
+      "17Landsのモックドラフト（site_draft_replay）URLからプールとピックログをサーバー側で取得する（draft_id単位でキャッシュ）。カード画像はScryfallの日本語版を優先し、無い場合は英語版を使う。",
+    request: z.object({ url: z.string().trim().min(1).max(500) }),
+    response: z.object({
+      ok: z.boolean(),
+      draftId: z.string(),
+      cached: z.boolean(),
+      error: z.string(),
+      expansion: z.string(),
+      pool: z.array(
+        z.object({ index: z.number(), name: z.string(), image: z.string() }),
+      ),
+      picklogText: z.string(),
+      pickCount: z.number(),
+    }),
+    async handler(ctx, args) {
+      const fail = (error: string) => ({
+        ok: false,
+        draftId: "",
+        cached: false,
+        error,
+        expansion: "",
+        pool: [],
+        picklogText: "",
+        pickCount: 0,
+      });
+      const ref = extractDraftRef(args.url);
+      if (!ref) {
+        return fail(
+          "URLからdraft_idを読み取れませんでした。https://www.17lands.com/site_draft_replay/<draft_id>/1/1 の形式で貼ってください。",
+        );
+      }
+      if (!ref.mock) {
+        return fail(
+          "これはモックドラフトのURLではありません。「モックドラフト」タブでは site_draft_replay のURLだけを受け付けます。実ドラフトは「レビュー作成」タブで取得してください。",
+        );
+      }
+      try {
+        const result = await loadMockBundleShared(ctx, ref.draftId);
+        if ("error" in result) return fail(result.error);
+        return {
+          ok: true,
+          draftId: ref.draftId,
+          cached: result.cached,
+          error: "",
+          expansion: result.bundle.expansion,
+          pool: result.bundle.pool,
+          picklogText: result.bundle.picklogText,
+          pickCount: result.bundle.pickCount,
+        };
+      } catch (e) {
+        const now = new Intl.DateTimeFormat("ja-JP", {
+          timeZone: "Asia/Tokyo",
+          dateStyle: "medium",
+          timeStyle: "short",
+        }).format(new Date());
+        if (e instanceof FetchStop) {
+          const hint =
+            e.status === 404
+              ? "このdraft_idのモックドラフトが見つかりませんでした。URLが正しいか確認してください。"
+              : e.status === 403 || e.status === 429
+                ? "17Lands側で接続が制限されています。時間をおいてから再試行してください（自動リトライはしていません）。"
+                : "17Landsから取得できませんでした。";
+          return fail(`${hint}（${e.message}、${now}）時間を置いて再試行してください。`);
+        }
+        return fail(`取得中にエラーが起きました（${now}）。時間を置いて再試行してください。`);
+      }
+    },
+  }),
+
+  getMockDeck: defineAction({
+    description: "モックドラフトのデッキ構築状態（サイド割当と基本地形枚数）を返す。未保存なら初期状態。",
+    request: z.object({ draftId: z.string().min(1).max(100) }),
+    response: z.object({
+      sideIndexes: z.array(z.number()),
+      basics: basicsSchema,
+    }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const rows = await db
+        .select()
+        .from(schema.mockDecks)
+        .where(eq(schema.mockDecks.draftId, args.draftId));
+      const row = rows[0];
+      const empty = { W: 0, U: 0, B: 0, R: 0, G: 0 };
+      if (!row) return { sideIndexes: [], basics: empty };
+      let sideIndexes: number[] = [];
+      let basics = empty;
+      try {
+        const parsedSide = JSON.parse(row.sideJson) as unknown;
+        if (Array.isArray(parsedSide)) {
+          sideIndexes = parsedSide.filter((v): v is number => typeof v === "number");
+        }
+      } catch {
+        sideIndexes = [];
+      }
+      try {
+        basics = basicsSchema.parse(JSON.parse(row.basicsJson) as unknown);
+      } catch {
+        basics = empty;
+      }
+      return { sideIndexes, basics };
+    },
+  }),
+
+  saveMockDeck: defineAction({
+    description: "モックドラフトのデッキ構築状態（サイド割当と基本地形枚数）を保存する。",
+    request: z.object({
+      draftId: z.string().min(1).max(100),
+      sideIndexes: z.array(z.number().int().min(0).max(200)).max(200),
+      basics: basicsSchema,
+    }),
+    response: z.object({ ok: z.boolean() }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const sideJson = JSON.stringify([...new Set(args.sideIndexes)].sort((a, b) => a - b));
+      const basicsJson = JSON.stringify(args.basics);
+      await db
+        .insert(schema.mockDecks)
+        .values({ draftId: args.draftId, sideJson, basicsJson, updatedAt: new Date() })
+        .onConflictDoUpdate({
+          target: schema.mockDecks.draftId,
+          set: { sideJson, basicsJson, updatedAt: new Date() },
+        });
+      return { ok: true };
+    },
+  }),
+
   judgeDraft: defineAction({
     description:
       "判定パケットから判定文とピックレビューを自動生成する。ドラフト＋デッキごとに1回だけ生成して保存し、再入力では保存済みの判定を返す。判定は履歴へ自動保存される。",
@@ -1223,6 +1754,19 @@ export const Actions = {
     }),
     response: judgeResponse,
     async handler(ctx, args): Promise<JudgeResult> {
+      // 「40枚未満のデッキは許可しない」はサーバー側でも強制する
+      // （実デッキは常に40枚以上なので実経路には影響しない）。
+      const mainCount = mainCardCount(args.deckText);
+      if (mainCount < 40) {
+        return {
+          ok: false,
+          judgment: "",
+          pickReview: "",
+          cached: false,
+          reviewId: 0,
+          error: `メインデッキが40枚未満です（現在${mainCount}枚）。40枚以上に構築してから判定してください。`,
+        };
+      }
       return judgeShared(ctx, args);
     },
   }),

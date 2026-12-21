@@ -204,12 +204,22 @@ export interface PickAnalysis {
   advice: string[];
 }
 
+// カード名から事前計算情報を引く（モックドラフトのカード表示用）。
+export function cardInfoOf(name: string): CardInfo | undefined {
+  const resolved = resolve(name);
+  return resolved ? PRE.cards[resolved] : undefined;
+}
+
 export function jaName(name: string): string {
-  return PRE.cards[name]?.name_ja ?? name;
+  // 省略記号の表記ゆれ（"..." / ". . ." / "…"）を正規化して引く。
+  // 直接引くと "Set Phasers to..." 形式で日本語名が出ない。
+  const resolved = resolve(name);
+  return (resolved ? PRE.cards[resolved]?.name_ja : undefined) ?? name;
 }
 
 export function dispName(name: string): string {
-  const ja = PRE.cards[name]?.name_ja;
+  const resolved = resolve(name);
+  const ja = resolved ? PRE.cards[resolved]?.name_ja : undefined;
   return ja ? `${ja}(${name})` : `${name}［英語名］`;
 }
 
