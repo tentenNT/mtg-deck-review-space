@@ -886,16 +886,38 @@ export interface ScryfallImagesResult {
   absent: string[];
 }
 
+export interface ScryfallRateState {
+  lastStartedAt: number | null;
+  chain: Promise<void>;
+  rateLimitedUntil?: number;
+}
+
+export interface ScryfallFetchOptions {
+  minIntervalMs?: number;
+  sleep?: (ms: number) => Promise<void>;
+  now?: () => number;
+  rateState?: ScryfallRateState;
+}
+
+const defaultScryfallRateState: ScryfallRateState = {
+  lastStartedAt: null,
+  chain: Promise.resolve(),
+};
+
 // Scryfallからカード画像URLの対応表を作る。日本語版を優先し、
 // 無いカードは英語版を使う（17Lands側の画像は使わない）。
 // 拡張セットと同梱セットを検索し、プールにあって見つからないカードは
 // カード名でも検索する（別セット収録のカードを取りこぼさないため）。
 // 言語ごとに独立に失敗させる（日本語版の失敗で英語版まで止めない）。
+// ただしScryfallの429を受け取った場合は、今回の取得処理全体で追加リクエストを止める。
+// Retry-Afterがある場合も今回の処理中には再試行せず、不完全として次回アクセスへ回す。
+// すべてのScryfallリクエストは共通のレート制御を通し、開始間隔を最低100ms空ける。
 // 取得に失敗しても対応表は返し、complete=false で不完全であることを伝える。
 export async function fetchScryfallImages(
   expansion: string,
   fetchFn: typeof fetch = fetch,
   fallbackNames: string[] = [],
+  options: ScryfallFetchOptions = {},
 ): Promise<ScryfallImagesResult> {
   const images = new Map<string, string>();
   // 両面カードは card_faces[] 側に image_uris があるため、そちらも読む。
@@ -911,6 +933,73 @@ export async function fetchScryfallImages(
   const headers = {
     Accept: "application/json",
     "User-Agent": "MTGDeckReviewSpace/1.0 (personal deck review)",
+  };
+  const minIntervalMs = Math.max(0, options.minIntervalMs ?? 100);
+  const sleep =
+    options.sleep ??
+    ((ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms)));
+  const now = options.now ?? (() => Date.now());
+  const rateState = options.rateState ?? defaultScryfallRateState;
+  let rateLimited = false;
+  const parseRetryAfterMs = (
+    response: Awaited<ReturnType<typeof fetch>>,
+  ): number | null => {
+    const responseHeaders = (
+      response as { headers?: { get?: (name: string) => string | null } }
+    ).headers;
+    const value =
+      responseHeaders?.get?.("Retry-After") ?? responseHeaders?.get?.("retry-after");
+    if (!value) return null;
+    const seconds = Number(value);
+    if (Number.isFinite(seconds)) return Math.max(0, seconds * 1000);
+    const dateMs = Date.parse(value);
+    if (Number.isFinite(dateMs)) return Math.max(0, dateMs - now());
+    return null;
+  };
+  type ScryfallFetchResult =
+    | { rateLimited: true }
+    | { rateLimited: false; response: Awaited<ReturnType<typeof fetch>> };
+  const scryfallFetch = async (url: string): Promise<ScryfallFetchResult> => {
+    if (rateLimited) return { rateLimited: true };
+    const run = rateState.chain.then(async (): Promise<ScryfallFetchResult> => {
+      if (rateLimited) return { rateLimited: true };
+      const beforeWait = now();
+      if (
+        rateState.rateLimitedUntil !== undefined &&
+        rateState.rateLimitedUntil > beforeWait
+      ) {
+        rateLimited = true;
+        return { rateLimited: true };
+      }
+      if (rateState.lastStartedAt !== null) {
+        const waitMs = minIntervalMs - (beforeWait - rateState.lastStartedAt);
+        if (waitMs > 0) await sleep(waitMs);
+      }
+      if (rateLimited) return { rateLimited: true };
+      const afterWait = now();
+      if (
+        rateState.rateLimitedUntil !== undefined &&
+        rateState.rateLimitedUntil > afterWait
+      ) {
+        rateLimited = true;
+        return { rateLimited: true };
+      }
+      rateState.lastStartedAt = afterWait;
+      const response = await fetchFn(url, { headers });
+      if ((response as { status?: number }).status === 429) {
+        rateLimited = true;
+        const retryAfterMs = parseRetryAfterMs(response);
+        if (retryAfterMs !== null) {
+          rateState.rateLimitedUntil = now() + retryAfterMs;
+        }
+      }
+      return { rateLimited: false, response };
+    });
+    rateState.chain = run.then(
+      () => undefined,
+      () => undefined,
+    );
+    return run;
   };
   const expansionCode = expansion.trim().toLowerCase();
   // プレイブースターに複数セットが混ざる場合がある（例: TRKのパックにSDSの
@@ -937,7 +1026,9 @@ export async function fetchScryfallImages(
       let url: string | null =
         `https://api.scryfall.com/cards/search?q=${encodeURIComponent(`set:${setCode} lang:${lang}`)}&unique=cards`;
       while (url) {
-        const res = await fetchFn(url, { headers });
+        const fetched = await scryfallFetch(url);
+        if (fetched.rateLimited) return false;
+        const res = fetched.response;
         // Scryfallの検索404は「該当なし」であり、取得失敗ではない。
         if ((res as { status?: number }).status === 404) return true;
         if (!res.ok) return false;
@@ -955,86 +1046,153 @@ export async function fetchScryfallImages(
       return false;
     }
   };
-  const fetchNameLang = async (
-    name: string,
+  const escapeName = (name: string) =>
+    name.replace(/\\/g, "\\\\").replace(/"/g, '\\"');
+  const fetchNamesLang = async (
+    names: string[],
     lang: string,
-  ): Promise<{ ok: boolean; image: string }> => {
-    const escaped = name.replace(/\\/g, "\\\\").replace(/"/g, '\\"');
-    const query = `!"${escaped}" lang:${lang}`;
-    let url: string | null =
-      `https://api.scryfall.com/cards/search?q=${encodeURIComponent(query)}&unique=prints&order=released&dir=desc`;
-    const candidates: { image: string; setRank: number; releasedAt: string }[] = [];
-    try {
-      while (url) {
-        const res = await fetchFn(url, { headers });
-        if ((res as { status?: number }).status === 404) return { ok: true, image: "" };
-        if (!res.ok) return { ok: false, image: "" };
-        const data = asRecord(await res.json());
-        for (const cardRaw of asArray(data.data)) {
-          const card = asRecord(cardRaw);
-          const setRankRaw = setCodes.indexOf(asStr(card.set).toLowerCase());
-          const setRank = setRankRaw >= 0 ? setRankRaw : setCodes.length + 1;
-          const releasedAt = asStr(card.released_at);
-          if (asStr(card.name).trim() === name) {
-            const image = imageOf(card);
-            if (image) candidates.push({ image, setRank, releasedAt });
+  ): Promise<{ ok: boolean; imagesByName: Map<string, string> }> => {
+    const imagesByName = new Map<string, string>();
+    let ok = true;
+    // カードごとに検索するとリクエストが増えるため、複数カードをOR検索でまとめる。
+    const chunkSize = 5;
+    for (let i = 0; i < names.length; i += chunkSize) {
+      if (rateLimited) {
+        ok = false;
+        break;
+      }
+      const chunk = names.slice(i, i + chunkSize);
+      const candidatesByName = new Map<
+        string,
+        { image: string; setRank: number; releasedAt: string }[]
+      >();
+      const addCandidate = (
+        name: string,
+        image: string,
+        setRank: number,
+        releasedAt: string,
+      ) => {
+        if (!chunk.includes(name) || !image) return;
+        const candidates = candidatesByName.get(name) ?? [];
+        candidates.push({ image, setRank, releasedAt });
+        candidatesByName.set(name, candidates);
+      };
+      const query = `(${chunk.map((n) => `!"${escapeName(n)}"`).join(" or ")}) lang:${lang}`;
+      let url: string | null =
+        `https://api.scryfall.com/cards/search?q=${encodeURIComponent(query)}&unique=prints&order=released&dir=desc`;
+      try {
+        while (url) {
+          const fetched = await scryfallFetch(url);
+          if (fetched.rateLimited) {
+            ok = false;
+            url = null;
+            break;
           }
-          for (const faceRaw of asArray(card.card_faces)) {
-            const face = asRecord(faceRaw);
-            if (asStr(face.name).trim() === name) {
-              const image =
-                asStr(asRecord(face.image_uris).normal).trim() || imageOf(card);
-              if (image) candidates.push({ image, setRank, releasedAt });
+          const res = fetched.response;
+          if ((res as { status?: number }).status === 404) {
+            url = null;
+            break;
+          }
+          if (!res.ok) {
+            ok = false;
+            url = null;
+            break;
+          }
+          const data = asRecord(await res.json());
+          for (const cardRaw of asArray(data.data)) {
+            const card = asRecord(cardRaw);
+            const setRankRaw = setCodes.indexOf(asStr(card.set).toLowerCase());
+            const setRank = setRankRaw >= 0 ? setRankRaw : setCodes.length + 1;
+            const releasedAt = asStr(card.released_at);
+            const cardName = asStr(card.name).trim();
+            if (chunk.includes(cardName)) {
+              addCandidate(cardName, imageOf(card), setRank, releasedAt);
+            }
+            for (const faceRaw of asArray(card.card_faces)) {
+              const face = asRecord(faceRaw);
+              const faceName = asStr(face.name).trim();
+              if (chunk.includes(faceName)) {
+                addCandidate(
+                  faceName,
+                  asStr(asRecord(face.image_uris).normal).trim() || imageOf(card),
+                  setRank,
+                  releasedAt,
+                );
+              }
             }
           }
+          if (data.has_more === true) {
+            url = asStr(data.next_page) || null;
+            if (!url) ok = false;
+          } else {
+            url = null;
+          }
         }
-        if (data.has_more === true) {
-          url = asStr(data.next_page) || null;
-          if (!url) return { ok: false, image: "" };
-        } else {
-          url = null;
-        }
+      } catch {
+        ok = false;
       }
-    } catch {
-      return { ok: false, image: "" };
+      for (const [name, candidates] of candidatesByName) {
+        // 同梱セットの印刷を優先し、次に新しい印刷を選ぶ。
+        candidates.sort(
+          (a, b) => a.setRank - b.setRank || b.releasedAt.localeCompare(a.releasedAt),
+        );
+        const image = candidates[0]?.image;
+        if (image) imagesByName.set(name, image);
+      }
+      if (rateLimited) {
+        ok = false;
+        break;
+      }
     }
-    // 同梱セットの印刷を優先し、次に新しい印刷を選ぶ。
-    candidates.sort(
-      (a, b) => a.setRank - b.setRank || b.releasedAt.localeCompare(a.releasedAt),
-    );
-    return { ok: true, image: candidates[0]?.image ?? "" };
+    return { ok: ok && !rateLimited, imagesByName };
   };
 
   let jaOk = setCodes.length > 0;
   for (const setCode of setCodes) {
+    if (rateLimited) {
+      jaOk = false;
+      break;
+    }
     if (!(await fetchSetLang(setCode, "ja"))) jaOk = false;
   }
-  let enOk = setCodes.length > 0;
-  for (const setCode of setCodes) {
-    if (!(await fetchSetLang(setCode, "en"))) enOk = false;
+  let enOk = setCodes.length > 0 && !rateLimited;
+  if (!rateLimited) {
+    for (const setCode of setCodes) {
+      if (rateLimited) {
+        enOk = false;
+        break;
+      }
+      if (!(await fetchSetLang(setCode, "en"))) enOk = false;
+    }
   }
 
   const absent: string[] = [];
-  let fallbackComplete = true;
+  let fallbackComplete = !rateLimited;
   const uniqueFallbackNames = [
     ...new Set(fallbackNames.map((n) => n.trim()).filter(Boolean)),
   ];
-  for (const name of uniqueFallbackNames) {
-    if (images.has(name)) continue;
-    const ja = await fetchNameLang(name, "ja");
-    if (ja.image) {
-      images.set(name, ja.image);
-      continue;
+  const missingNames = uniqueFallbackNames.filter((name) => !images.has(name));
+  if (missingNames.length > 0 && !rateLimited) {
+    const jaBatch = await fetchNamesLang(missingNames, "ja");
+    for (const [name, image] of jaBatch.imagesByName) images.set(name, image);
+    const remainingNames = missingNames.filter((name) => !images.has(name));
+    let enBatch: { ok: boolean; imagesByName: Map<string, string> } = {
+      ok: true,
+      imagesByName: new Map(),
+    };
+    if (remainingNames.length > 0 && !rateLimited) {
+      enBatch = await fetchNamesLang(remainingNames, "en");
+      for (const [name, image] of enBatch.imagesByName) images.set(name, image);
     }
-    const en = await fetchNameLang(name, "en");
-    if (en.image) {
-      images.set(name, en.image);
+    if (!jaBatch.ok || !enBatch.ok || rateLimited) {
       // 日本語版の取得が失敗していた場合は、後で日本語版へ差し替えるため不完全とする。
-      if (!ja.ok || !en.ok) fallbackComplete = false;
-      continue;
+      // 429の場合も「存在しない」とは確定せず、不完全として次回へ回す。
+      fallbackComplete = false;
+    } else {
+      for (const name of remainingNames) {
+        if (!images.has(name)) absent.push(name);
+      }
     }
-    if (ja.ok && en.ok) absent.push(name);
-    else fallbackComplete = false;
   }
   return { images, complete: jaOk && enOk && fallbackComplete, absent };
 }

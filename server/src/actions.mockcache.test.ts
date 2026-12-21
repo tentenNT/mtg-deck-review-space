@@ -367,6 +367,62 @@ describe("Scryfall失敗の回復", () => {
     expect(counts.lands).toBe(1);
     expect(counts.scryfall).toBe(scryAfterFirst);
   });
+
+  test("429による不完全な再取得では既存キャッシュの画像を失わない", async () => {
+    const id = "66666666666666666666666666666666";
+    const cached = {
+      mock: true,
+      kind: "mock",
+      expansion: "TRK",
+      pool: [
+        { index: 0, name: "Card A", image: "https://img/ja-a.webp" },
+        { index: 1, name: "Card B", image: "https://img/en-b.webp" },
+      ],
+      picklogText: "P1P1 取: Card A\nP1P2 取: Card B\n",
+      pickCount: 2,
+      imagesComplete: false,
+      imagesAbsent: [],
+    };
+    store.set(id, {
+      draftId: id,
+      picklogText: cached.picklogText,
+      pickCount: 2,
+      bundleJson: JSON.stringify(cached),
+    });
+    (globalThis as any).fetch = async (url: string) => {
+      const u = String(url);
+      if (u.includes("17lands.com")) {
+        counts.lands = (counts.lands ?? 0) + 1;
+        return { ok: true, status: 200, json: async () => mockPayload() };
+      }
+      if (u.includes("scryfall.com")) {
+        counts.scryfall = (counts.scryfall ?? 0) + 1;
+        return {
+          ok: false,
+          status: 429,
+          headers: { get: () => null },
+          json: async () => ({}),
+        };
+      }
+      throw new Error(`unexpected fetch: ${u}`);
+    };
+
+    const r = await fetchMockDraft(ctx, { url: mockUrl(id) });
+    expect(r.ok).toBe(true);
+    expect(counts.lands ?? 0).toBe(0);
+    expect(counts.scryfall).toBe(1);
+    expect(r.pool.map((c: any) => c.image)).toEqual([
+      "https://img/ja-a.webp",
+      "https://img/en-b.webp",
+    ]);
+    const stored = JSON.parse(store.get(id)!.bundleJson!);
+    expect(stored.imagesComplete).toBe(false);
+    expect(stored.imagesAbsent).toEqual([]);
+    expect(stored.pool.map((c: any) => c.image)).toEqual([
+      "https://img/ja-a.webp",
+      "https://img/en-b.webp",
+    ]);
+  });
 });
 
 describe("実ドラフトとモックの種別分離", () => {
