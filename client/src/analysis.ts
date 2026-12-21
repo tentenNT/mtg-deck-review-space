@@ -896,3 +896,25 @@ export function buildPacket(a: Analysis): string {
   }
   return packet;
 }
+
+// ---- 非同期リクエストの最新性ガード ----
+// 判定リクエストの完了順序が前後しても、古い対象（別デッキ・別ドラフト）の
+// 結果が現在の画面を上書きしないための仕組み。リクエスト開始時に通し番号を
+// 採番し、完了時に「現在の通し番号と一致する場合だけ」画面へ反映する。
+// 対象の切り替え時は invalidate() で進行中リクエストを無効化する。
+export interface LatestRequestGuard {
+  begin: () => number;
+  invalidate: () => void;
+  isCurrent: (seq: number) => boolean;
+}
+
+export function createLatestRequestGuard(): LatestRequestGuard {
+  let seq = 0;
+  return {
+    begin: () => ++seq,
+    invalidate: () => {
+      seq += 1;
+    },
+    isCurrent: (s: number) => s === seq,
+  };
+}

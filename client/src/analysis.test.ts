@@ -1,7 +1,7 @@
 // analysis.ts の回帰テスト（Issue #3 / #5 / #6）。
 // 実行: bun test
 import { describe, expect, test } from "bun:test";
-import { analyze, analyzePicks, buildPacket } from "./analysis";
+import { analyze, analyzePicks, buildPacket, createLatestRequestGuard } from "./analysis";
 
 const SAMPLE_PICKLOG = `P1P1 取: Munitions Enthusiast
 流: Sela, Tal Shiar Paradox、Conquest Mission、Organic Avulsion Unit、Combadge、Shuttle Ace、Humpback Whales、Obsidian Order Operative、Stray from History、Planetary Bombardment、Reckless Impulse、Astute Terraformer、I'm a Doctor, Not a . . .、Risa
@@ -311,5 +311,59 @@ describe("buildPacket: 文字数上限の最終保証（#5）", () => {
     const packet = buildPacket(a);
     expect(packet.length).toBeLessThanOrEqual(3500);
     expect(packet.endsWith("（文字数上限のため以下を省略）")).toBe(true);
+  });
+});
+
+describe("判定リクエストの最新性ガード", () => {
+  // App.tsx の onSuccess/onError と同じ反映判定を再現する。
+  function makeScreen() {
+    const guard = createLatestRequestGuard();
+    const screen = { judgment: "", error: "" };
+    const applySuccess = (seq: number, judgment: string) => {
+      if (!guard.isCurrent(seq)) return;
+      screen.judgment = judgment;
+      screen.error = "";
+    };
+    const applyError = (seq: number, error: string) => {
+      if (!guard.isCurrent(seq)) return;
+      screen.error = error;
+    };
+    return { guard, screen, applySuccess, applyError };
+  }
+
+  test("デッキ切り替え後に古い判定が遅れて完了しても表示は上書きされない", () => {
+    const { guard, screen, applySuccess } = makeScreen();
+    const seqA = guard.begin(); // デッキAの判定開始
+    const seqB = guard.begin(); // 完了前にデッキBへ切り替え、Bの判定開始
+    applySuccess(seqB, "Bの判定"); // Bが先に完了
+    applySuccess(seqA, "Aの判定"); // Aが遅れて完了
+    expect(screen.judgment).toBe("Bの判定");
+  });
+
+  test("古いリクエストの失敗が新しい対象のエラー表示を上書きしない", () => {
+    const { guard, screen, applySuccess, applyError } = makeScreen();
+    const seqA = guard.begin();
+    const seqB = guard.begin();
+    applySuccess(seqB, "Bの判定");
+    applyError(seqA, "Aの失敗");
+    expect(screen.judgment).toBe("Bの判定");
+    expect(screen.error).toBe("");
+    // 最新リクエスト自身の失敗は表示される
+    const seqC = guard.begin();
+    applyError(seqC, "Cの失敗");
+    expect(screen.error).toBe("Cの失敗");
+  });
+
+  test("別ドラフト取得（invalidate）後は前の判定が完了しても反映されない", () => {
+    const { guard, screen, applySuccess, applyError } = makeScreen();
+    const seqOld = guard.begin(); // 前のドラフトの判定開始
+    guard.invalidate(); // 別ドラフトの取得開始
+    applySuccess(seqOld, "前のドラフトの判定");
+    applyError(seqOld, "前のドラフトの失敗");
+    expect(screen.judgment).toBe("");
+    expect(screen.error).toBe("");
+    const seqNew = guard.begin(); // 新しいドラフトの判定
+    applySuccess(seqNew, "新しいドラフトの判定");
+    expect(screen.judgment).toBe("新しいドラフトの判定");
   });
 });

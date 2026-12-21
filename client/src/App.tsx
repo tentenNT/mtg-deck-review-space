@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react";
+import { useMemo, useRef, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { SafeAreaTopScrim } from "@hatch/space-sdk/client";
 import { actionFields } from "@hatch/space-sdk/fields" with { type: "macro" };
@@ -7,6 +7,7 @@ import { api, type ApiResponse } from "./api";
 import {
 analyze,
 buildPacket,
+createLatestRequestGuard,
 dispName,
 fmt0,
 fmt1,
@@ -117,11 +118,20 @@ function CreateTab({ onSaved }: { onSaved: () => void }) {
     cached: boolean;
   } | null>(null);
   const [judgeError, setJudgeError] = useState("");
+  // 判定リクエストの最新性ガード。デッキ切り替えや別ドラフト取得の後に
+  // 古いリクエストが遅れて完了しても、現在の表示を上書きしないために使う。
+  const judgeGuardRef = useRef(createLatestRequestGuard());
 
   // 自動判定: 分析のたびに呼ぶが、生成はドラフト＋デッキごとに1回だけ。
   // 保存済みの判定がある場合はそれが返る（再判定は force のときだけ）。
   const judge = useMutation({
-    mutationFn: (vars: { f: FetchedDraft; deckIndex: number; analysis: Analysis; force: boolean }) => {
+    mutationFn: (vars: {
+      f: FetchedDraft;
+      deckIndex: number;
+      analysis: Analysis;
+      force: boolean;
+      seq: number;
+    }) => {
       const deck = vars.f.decks.find((d) => d.index === vars.deckIndex);
       return api.judgeDraft({
         draftId: vars.f.draftId,
@@ -137,7 +147,9 @@ function CreateTab({ onSaved }: { onSaved: () => void }) {
         force: vars.force,
       });
     },
-    onSuccess: (r) => {
+    onSuccess: (r, vars) => {
+      // 現在表示中の対象に対する最新リクエストの場合だけ画面へ反映する。
+      if (!judgeGuardRef.current.isCurrent(vars.seq)) return;
       if (!r.ok) {
         setJudgeError(r.error);
         return;
@@ -146,9 +158,21 @@ function CreateTab({ onSaved }: { onSaved: () => void }) {
       setJudgeResult({ judgment: r.judgment, pickReview: r.pickReview, cached: r.cached });
       void queryClient.invalidateQueries({ queryKey: ["reviews"] });
     },
-    onError: (e) =>
-      setJudgeError(`判定できませんでした: ${e instanceof Error ? e.message : String(e)}`),
+    onError: (e, vars) => {
+      if (!judgeGuardRef.current.isCurrent(vars.seq)) return;
+      setJudgeError(`判定できませんでした: ${e instanceof Error ? e.message : String(e)}`);
+    },
   });
+
+  const startJudge = (vars: {
+    f: FetchedDraft;
+    deckIndex: number;
+    analysis: Analysis;
+    force: boolean;
+  }) => {
+    const seq = judgeGuardRef.current.begin();
+    judge.mutate({ ...vars, seq });
+  };
 
   const fetchDraft = useMutation({
     mutationFn: () => api.fetchDraft({ url: draftUrl.trim() }),
@@ -169,7 +193,7 @@ function CreateTab({ onSaved }: { onSaved: () => void }) {
       setResult(analysis);
       setJudgeResult(null);
       setJudgeError("");
-      judge.mutate({ f: r, deckIndex: r.mainDeckIndex, analysis, force: false });
+      startJudge({ f: r, deckIndex: r.mainDeckIndex, analysis, force: false });
       setFetchNotice(
         (r.cached
           ? "キャッシュから読み込みました（17Landsへ再取得していません）。"
@@ -199,7 +223,7 @@ function CreateTab({ onSaved }: { onSaved: () => void }) {
     setResult(analysis);
     setJudgeResult(null);
     setJudgeError("");
-    judge.mutate({ f: fetched, deckIndex: index, analysis, force: false });
+    startJudge({ f: fetched, deckIndex: index, analysis, force: false });
   };
 
   return (
@@ -326,7 +350,7 @@ function CreateTab({ onSaved }: { onSaved: () => void }) {
                     type="button"
                     disabled={judge.isPending}
                     onClick={() =>
-                      judge.mutate({ f: fetched, deckIndex: selectedDeck, analysis: result, force: false })
+                      startJudge({ f: fetched, deckIndex: selectedDeck, analysis: result, force: false })
                     }
                     className="mt-2 min-h-11 rounded-[var(--radius)] border border-[var(--accent)] px-4 py-2 text-sm font-bold text-[var(--accent)] disabled:opacity-50"
                   >
@@ -362,7 +386,7 @@ function CreateTab({ onSaved }: { onSaved: () => void }) {
                       type="button"
                       disabled={judge.isPending}
                       onClick={() =>
-                        judge.mutate({ f: fetched, deckIndex: selectedDeck, analysis: result, force: true })
+                        startJudge({ f: fetched, deckIndex: selectedDeck, analysis: result, force: true })
                       }
                       className="min-h-11 rounded-[var(--radius)] border border-[var(--border)] px-4 py-2 text-sm font-bold text-[var(--dim)] disabled:opacity-50"
                     >
