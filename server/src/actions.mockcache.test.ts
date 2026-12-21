@@ -231,6 +231,142 @@ describe("Scryfall失敗の回復", () => {
     ]);
     expect(JSON.parse(store.get(id)!.bundleJson!).imagesComplete).toBe(true);
   });
+
+  test("imagesComplete=trueでも画像が空の旧キャッシュはSDS画像で回復する", async () => {
+    const id = "44444444444444444444444444444444";
+    const legacy = {
+      mock: true,
+      kind: "mock",
+      expansion: "TRK",
+      pool: [
+        { index: 0, name: "Torbran, Thane of Red Fell", image: "" },
+        { index: 1, name: "Card A", image: "https://img/ja-a.webp" },
+      ],
+      picklogText: "P1P1 取: Torbran, Thane of Red Fell\nP1P2 取: Card A\n",
+      pickCount: 2,
+      imagesComplete: true,
+    };
+    store.set(id, {
+      draftId: id,
+      picklogText: legacy.picklogText,
+      pickCount: 2,
+      bundleJson: JSON.stringify(legacy),
+    });
+    (globalThis as any).fetch = async (url: string) => {
+      const u = String(url);
+      if (u.includes("17lands.com")) {
+        counts.lands = (counts.lands ?? 0) + 1;
+        return { ok: true, status: 200, json: async () => mockPayload() };
+      }
+      if (u.includes("scryfall.com")) {
+        counts.scryfall = (counts.scryfall ?? 0) + 1;
+        const decoded = decodeURIComponent(u);
+        const isJa = decoded.includes("lang:ja");
+        const data = decoded.includes("set:sds")
+          ? [
+              {
+                name: "Torbran, Thane of Red Fell",
+                set: "sds",
+                image_uris: {
+                  normal: isJa ? "https://img/sds-ja.webp" : "https://img/sds-en.webp",
+                },
+              },
+            ]
+          : [
+              {
+                name: "Card A",
+                set: "trk",
+                image_uris: {
+                  normal: isJa ? "https://img/ja-a.webp" : "https://img/en-a.webp",
+                },
+              },
+            ];
+        return { ok: true, status: 200, json: async () => ({ data, has_more: false }) };
+      }
+      throw new Error(`unexpected fetch: ${u}`);
+    };
+
+    const r = await fetchMockDraft(ctx, { url: mockUrl(id) });
+    expect(r.ok).toBe(true);
+    expect(counts.lands ?? 0).toBe(0);
+    expect(r.pool.map((c: any) => c.image)).toEqual([
+      "https://img/sds-ja.webp",
+      "https://img/ja-a.webp",
+    ]);
+    const stored = JSON.parse(store.get(id)!.bundleJson!);
+    expect(stored.imagesComplete).toBe(true);
+    expect(stored.imagesAbsent).toEqual([]);
+  });
+
+  test("画像が無いと確定したカードは再試行し続けない", async () => {
+    const id = "55555555555555555555555555555555";
+    const payload = {
+      expansion: "TRK",
+      picks: [
+        {
+          pack_number: 0,
+          pick_number: 0,
+          pick: { name: "Card A" },
+          available: [{ name: "Card A" }],
+        },
+        {
+          pack_number: 0,
+          pick_number: 1,
+          pick: { name: "Ghost Card" },
+          available: [{ name: "Ghost Card" }],
+        },
+      ],
+    };
+    (globalThis as any).fetch = async (url: string) => {
+      const u = String(url);
+      if (u.includes("17lands.com")) {
+        counts.lands = (counts.lands ?? 0) + 1;
+        return { ok: true, status: 200, json: async () => payload };
+      }
+      if (u.includes("scryfall.com")) {
+        counts.scryfall = (counts.scryfall ?? 0) + 1;
+        const decoded = decodeURIComponent(u);
+        if (decoded.includes('!"Ghost Card"')) {
+          return {
+            ok: false,
+            status: 404,
+            json: async () => ({ object: "error", code: "not_found" }),
+          };
+        }
+        const isJa = decoded.includes("lang:ja");
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            data: [
+              {
+                name: "Card A",
+                set: "trk",
+                image_uris: {
+                  normal: isJa ? "https://img/ja-a.webp" : "https://img/en-a.webp",
+                },
+              },
+            ],
+            has_more: false,
+          }),
+        };
+      }
+      throw new Error(`unexpected fetch: ${u}`);
+    };
+
+    const r1 = await fetchMockDraft(ctx, { url: mockUrl(id) });
+    expect(r1.ok).toBe(true);
+    expect(r1.pool.map((c: any) => c.image)).toEqual(["https://img/ja-a.webp", ""]);
+    const stored = JSON.parse(store.get(id)!.bundleJson!);
+    expect(stored.imagesComplete).toBe(true);
+    expect(stored.imagesAbsent).toEqual(["Ghost Card"]);
+
+    const scryAfterFirst = counts.scryfall;
+    const r2 = await fetchMockDraft(ctx, { url: mockUrl(id) });
+    expect(r2.ok).toBe(true);
+    expect(counts.lands).toBe(1);
+    expect(counts.scryfall).toBe(scryAfterFirst);
+  });
 });
 
 describe("実ドラフトとモックの種別分離", () => {

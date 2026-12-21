@@ -59,6 +59,135 @@ describe("モックドラフト変換", () => {
     expect(complete).toBe(true);
   });
 
+  test("TRKでは同梱セットSDSのカード画像も取得する", async () => {
+    const fakeFetch = (async (url: string) => {
+      const decoded = decodeURIComponent(url);
+      const isJa = decoded.includes("lang:ja");
+      const isSds = decoded.includes("set:sds");
+      const data = isSds
+        ? [
+            {
+              name: "Torbran, Thane of Red Fell",
+              set: "sds",
+              image_uris: {
+                normal: isJa
+                  ? "https://example/sds-ja.webp"
+                  : "https://example/sds-en.webp",
+              },
+            },
+          ]
+        : [
+            {
+              name: "Planetary Bombardment",
+              set: "trk",
+              image_uris: {
+                normal: isJa
+                  ? "https://example/trk-ja.webp"
+                  : "https://example/trk-en.webp",
+              },
+            },
+          ];
+      return { ok: true, status: 200, json: async () => ({ data, has_more: false }) };
+    }) as unknown as typeof fetch;
+    const { images, complete, absent } = await fetchScryfallImages("TRK", fakeFetch, [
+      "Torbran, Thane of Red Fell",
+    ]);
+    expect(images.get("Torbran, Thane of Red Fell")).toBe("https://example/sds-ja.webp");
+    expect(complete).toBe(true);
+    expect(absent).toEqual([]);
+  });
+
+  test("セット検索で見つからないカードは名前検索で同梱セット印刷を優先する", async () => {
+    const fakeFetch = (async (url: string) => {
+      const decoded = decodeURIComponent(url);
+      if (decoded.includes('!"Torbran, Thane of Red Fell"')) {
+        const isJa = decoded.includes("lang:ja");
+        const data = isJa
+          ? [
+              {
+                name: "Torbran, Thane of Red Fell",
+                set: "eld",
+                released_at: "2019-10-04",
+                image_uris: { normal: "https://example/eld-ja.webp" },
+              },
+              {
+                name: "Torbran, Thane of Red Fell",
+                set: "sds",
+                released_at: "2026-11-13",
+                image_uris: { normal: "https://example/sds-ja.webp" },
+              },
+            ]
+          : [
+              {
+                name: "Torbran, Thane of Red Fell",
+                set: "sds",
+                released_at: "2026-11-13",
+                image_uris: { normal: "https://example/sds-en.webp" },
+              },
+            ];
+        return { ok: true, status: 200, json: async () => ({ data, has_more: false }) };
+      }
+      return { ok: true, status: 200, json: async () => ({ data: [], has_more: false }) };
+    }) as unknown as typeof fetch;
+    const { images, complete, absent } = await fetchScryfallImages("TRK", fakeFetch, [
+      "Torbran, Thane of Red Fell",
+    ]);
+    expect(images.get("Torbran, Thane of Red Fell")).toBe("https://example/sds-ja.webp");
+    expect(complete).toBe(true);
+    expect(absent).toEqual([]);
+  });
+
+  test("名前検索でも見つからないカードは absent として確定する", async () => {
+    const fakeFetch = (async (url: string) => {
+      const decoded = decodeURIComponent(url);
+      if (decoded.includes('!"Ghost Card"')) {
+        return {
+          ok: false,
+          status: 404,
+          json: async () => ({ object: "error", code: "not_found" }),
+        };
+      }
+      return { ok: true, status: 200, json: async () => ({ data: [], has_more: false }) };
+    }) as unknown as typeof fetch;
+    const { images, complete, absent } = await fetchScryfallImages("TRK", fakeFetch, [
+      "Ghost Card",
+    ]);
+    expect(images.has("Ghost Card")).toBe(false);
+    expect(absent).toEqual(["Ghost Card"]);
+    expect(complete).toBe(true);
+  });
+
+  test("名前フォールバックで日本語版だけ失敗した場合は英語版を使い、不完全として伝える", async () => {
+    const fakeFetch = (async (url: string) => {
+      const decoded = decodeURIComponent(url);
+      if (decoded.includes('!"Torbran, Thane of Red Fell"')) {
+        if (decoded.includes("lang:ja")) throw new Error("ja name search down");
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            data: [
+              {
+                name: "Torbran, Thane of Red Fell",
+                set: "sds",
+                released_at: "2026-11-13",
+                image_uris: { normal: "https://example/sds-en.webp" },
+              },
+            ],
+            has_more: false,
+          }),
+        };
+      }
+      return { ok: true, status: 200, json: async () => ({ data: [], has_more: false }) };
+    }) as unknown as typeof fetch;
+    const { images, complete, absent } = await fetchScryfallImages("TRK", fakeFetch, [
+      "Torbran, Thane of Red Fell",
+    ]);
+    expect(images.get("Torbran, Thane of Red Fell")).toBe("https://example/sds-en.webp");
+    expect(complete).toBe(false);
+    expect(absent).toEqual([]);
+  });
+
   test("Scryfall取得に失敗しても空の対応表で続行し、不完全として伝える", async () => {
     const failingFetch = (async () => {
       throw new Error("network");
@@ -122,6 +251,12 @@ describe("モックドラフト変換", () => {
     const bundle = mockBundleFromJson(mockJson, new Map(), true);
     expect(bundle!.kind).toBe("mock");
     expect(bundle!.imagesComplete).toBe(true);
+    expect(bundle!.imagesAbsent).toEqual([]);
     expect(mockBundleFromJson(mockJson, new Map())!.imagesComplete).toBe(false);
+    const absentBundle = mockBundleFromJson(mockJson, new Map(), true, [
+      "Planetary Bombardment",
+      "Not In Pool",
+    ]);
+    expect(absentBundle!.imagesAbsent).toEqual(["Planetary Bombardment"]);
   });
 });
