@@ -5,15 +5,43 @@ import { Actions } from "./actions";
 const DRAFT_ID = "0123456789abcdef0123456789abcdef";
 const URL_ARG = `https://www.17lands.com/details/${DRAFT_ID}`;
 
-// ---- フェイクDB（draftCache の select/insert/onConflictDoUpdate だけ実装） ----
+// ---- フェイクDB（draftCache の select/insert/update を、条件付き更新の意味まで含めて実装） ----
 type Row = { draftId: string; picklogText: string; pickCount: number; bundleJson: string | null; fetchedAt?: Date };
 let store = new Map<string, Row>();
+let afterSelectHook: (() => void) | null = null;
+let casMisses = 0;
+
+// drizzle の and(eq(...), eq(...)) 条件から列名→値の対応を取り出す
+function extractEqPairs(cond: any): Record<string, unknown> {
+  const pairs: Record<string, unknown> = {};
+  const walk = (node: any) => {
+    if (!node || typeof node !== "object") return;
+    if (Array.isArray(node)) { node.forEach(walk); return; }
+    if (typeof node.name === "string" && typeof node.columnType === "string") {
+      pairs.__lastColumn = node.name;
+    }
+    if (node.encoder && typeof node.encoder.name === "string") {
+      pairs[node.encoder.name] = node.value;
+    }
+    if (Array.isArray(node.queryChunks)) node.queryChunks.forEach(walk);
+  };
+  walk(cond);
+  return pairs;
+}
 
 function fakeDb() {
   return {
     select: () => ({
       from: () => ({
-        where: () => Promise.resolve([...store.values()]),
+        where: () => {
+          const snap = [...store.values()];
+          if (afterSelectHook) {
+            const h = afterSelectHook;
+            afterSelectHook = null;
+            h();
+          }
+          return Promise.resolve(snap);
+        },
       }),
     }),
     insert: () => ({
@@ -23,6 +51,31 @@ function fakeDb() {
           store.set(v.draftId, cur ? { ...cur, ...set } : { ...v });
           return Promise.resolve();
         },
+        onConflictDoNothing: () => ({
+          returning: () => {
+            if (store.has(v.draftId)) return Promise.resolve([]);
+            const row = { ...v };
+            store.set(v.draftId, row);
+            return Promise.resolve([row]);
+          },
+        }),
+      }),
+    }),
+    update: () => ({
+      set: (s: Partial<Row>) => ({
+        where: (cond: any) => ({
+          returning: () => {
+            const m = extractEqPairs(cond);
+            const row = store.get(String(m.draft_id));
+            if (!row || row.bundleJson !== m.bundle_json) {
+              casMisses += 1;
+              return Promise.resolve([]);
+            }
+            const updated = { ...row, ...s };
+            store.set(row.draftId, updated);
+            return Promise.resolve([updated]);
+          },
+        }),
       }),
     }),
   };
@@ -93,6 +146,8 @@ const fetchDraft = (Actions as any).fetchDraft.handler as (c: any, a: { url: str
 
 beforeEach(() => {
   store = new Map();
+  afterSelectHook = null;
+  casMisses = 0;
   failPlan = {};
   failStatus = 500;
   delayMs = 0;
@@ -250,5 +305,64 @@ describe("PR-D 部分保存と再開", () => {
     expect(stored.record).toBe("6勝3敗");
     expect(rB.ok).toBe(true);
     expect(rB.record).toBe("6勝3敗");
+  });
+
+  test("Bが部分を読んだ後にAが完成させても、Bの古い部分保存で完成キャッシュは退行しない", async () => {
+    // レビュー指摘の順序を明示的に再現する:
+    // 1. B が部分キャッシュを読み取る（savePartial の select）
+    // 2. A が完成バンドルを書き込む
+    // 3. B が古い部分バンドルを書き込もうとする → 条件付き更新で弾かれる
+    const modB = await import("./actions?workerB2" as any);
+    const fetchDraftB = (modB as any).Actions.fetchDraft.handler as typeof fetchDraft;
+    // 初期状態: event と deck0 まで保存済みの部分バンドル
+    const partialSeed = {
+      partial: true,
+      event: {
+        wins: 6, losses: 3, format: "QuickDraft", colors: "RG", indices: [0, 1],
+        usage: [{ index: 0, wins: 1, losses: 1 }, { index: 1, wins: 5, losses: 2 }],
+        lastDeckIndex: 1, provisional: false,
+      },
+      decks: [{ index: 0, deckText: "Deck\n2 Card A\n1 Card B\n2 Mountain\n\nSideboard\n1 Card B\n", colors: "RG" }],
+      picklogText: "",
+      pickCount: 0,
+    };
+    store.set(DRAFT_ID, { draftId: DRAFT_ID, picklogText: "", pickCount: 0, bundleJson: JSON.stringify(partialSeed) });
+    const completeBundle = {
+      record: "6勝3敗", format: "QuickDraft", colors: "RG", provisional: false,
+      defaultMainDeckIndex: 1,
+      decks: [
+        { index: 0, deckText: "Deck\n2 Card A\n1 Card B\n2 Mountain\n\nSideboard\n1 Card B\n", colors: "RG" },
+        { index: 1, deckText: "Deck\n2 Card A\n1 Card C\n2 Mountain\n\nSideboard\n1 Card B\n", colors: "RG" },
+      ],
+      usage: partialSeed.event.usage, diffs: [], summaryLines: [], diffLines: [],
+      picklogText: "P1P1 取: Card A\n", pickCount: 1,
+    };
+    // B の deck1 取得中に、B の savePartial の select 直後で A の完成書き込みが入るよう仕込む
+    const baseFetch = (globalThis as any).fetch;
+    (globalThis as any).fetch = async (url: string, init?: any) => {
+      const u = String(url);
+      if (u.includes("deck_index=1")) {
+        afterSelectHook = () => {
+          store.set(DRAFT_ID, {
+            draftId: DRAFT_ID,
+            picklogText: completeBundle.picklogText,
+            pickCount: completeBundle.pickCount,
+            bundleJson: JSON.stringify(completeBundle),
+          });
+        };
+      }
+      return baseFetch(url, init);
+    };
+    const rB = await fetchDraftB(ctx, { url: URL_ARG });
+    // 条件付き更新が実際に弾いたこと（書き込み時点の保護が働いたこと）
+    expect(casMisses).toBeGreaterThanOrEqual(1);
+    // 完成バンドルが保持され、B もそれで応答する
+    const stored = JSON.parse(store.get(DRAFT_ID)!.bundleJson!);
+    expect(stored.partial).toBeUndefined();
+    expect(stored.record).toBe("6勝3敗");
+    expect(stored.decks.length).toBe(2);
+    expect(rB.ok).toBe(true);
+    expect(rB.record).toBe("6勝3敗");
+    expect(rB.decks.length).toBe(2);
   });
 });

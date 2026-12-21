@@ -3,7 +3,7 @@
 // 403・429では即停止）と、レビュー履歴の保存・取得を担う。
 // アカウント系IDと試合中の詳細は保存も返却もしない。
 import { defineAction, z, type ActionsModule, type Ctx } from "@hatch/space-sdk";
-import { desc, eq } from "drizzle-orm";
+import { and, desc, eq } from "drizzle-orm";
 import * as schema from "./schema";
 import { SEED_PICK_FLAGS, SEED_PICK_REVIEW, SEED_PICKLOG } from "./seedPick";
 
@@ -264,9 +264,13 @@ function parseCachedBundle(bundleJson: string | null | undefined): {
 
 // 部分バンドルを保存する。保存済みの部分とは単調に合流させ（デッキは index 単位の和集合、
 // ピックログは空で上書きしない）、完成バンドルが既にある場合は上書きせずそれを返す。
-// 複数ワーカーが同時に走っても、完成済みキャッシュが部分バンドルへ退行しない。
 // event は置換セマンティクス: 呼び出し側が渡さなければ保存済み event も残さない
 // （進行中イベントの古い派生値を固定しないため。event は再取得できる）。
+//
+// 書き込みは条件付き更新（CAS）で行う: 合流の根拠にした bundle_json と書き込み時点の
+// 保存値が一致する場合だけ更新する単一のUPDATEなので、読み取りと書き込みの間に
+// 別ワーカーが完成バンドルを書いていれば更新は0件になり、完成キャッシュは退行しない。
+// その場合は読み直して合流し直す（完成バンドルならそれを返す）。
 async function savePartial(
   ctx: Ctx,
   draftId: string,
@@ -274,46 +278,73 @@ async function savePartial(
   opts?: { replaceDecks?: boolean },
 ): Promise<DraftBundle | null> {
   const db = ctx.db<typeof schema>();
-  const rows = await db
-    .select()
-    .from(schema.draftCache)
-    .where(eq(schema.draftCache.draftId, draftId));
-  const current = parseCachedBundle(rows[0]?.bundleJson);
-  if (current.complete) return current.complete;
+  for (let attempt = 0; attempt < 3; attempt++) {
+    const rows = await db
+      .select()
+      .from(schema.draftCache)
+      .where(eq(schema.draftCache.draftId, draftId));
+    const row = rows[0];
+    const current = parseCachedBundle(row?.bundleJson);
+    if (current.complete) return current.complete;
 
-  const merged: PartialBundle = {
-    partial: true,
-    decks: partial.decks,
-    picklogText: partial.picklogText,
-    pickCount: partial.pickCount,
-  };
-  if (partial.event) merged.event = partial.event;
-  if (current.partial) {
-    if (!opts?.replaceDecks) {
-      const byIndex = new Map(current.partial.decks.map((d) => [d.index, d]));
-      for (const d of partial.decks) byIndex.set(d.index, d);
-      merged.decks = [...byIndex.values()].sort((a, b) => a.index - b.index);
+    const merged: PartialBundle = {
+      partial: true,
+      decks: partial.decks,
+      picklogText: partial.picklogText,
+      pickCount: partial.pickCount,
+    };
+    if (partial.event) merged.event = partial.event;
+    if (current.partial) {
+      if (!opts?.replaceDecks) {
+        const byIndex = new Map(current.partial.decks.map((d) => [d.index, d]));
+        for (const d of partial.decks) byIndex.set(d.index, d);
+        merged.decks = [...byIndex.values()].sort((a, b) => a.index - b.index);
+      }
+      if (!merged.picklogText && current.partial.picklogText) {
+        merged.picklogText = current.partial.picklogText;
+        merged.pickCount = current.partial.pickCount;
+      }
     }
-    if (!merged.picklogText && current.partial.picklogText) {
-      merged.picklogText = current.partial.picklogText;
-      merged.pickCount = current.partial.pickCount;
-    }
-  }
 
-  const bundleJson = JSON.stringify(merged);
-  await db
-    .insert(schema.draftCache)
-    .values({ draftId, picklogText: merged.picklogText, pickCount: merged.pickCount, bundleJson })
-    .onConflictDoUpdate({
-      target: schema.draftCache.draftId,
-      set: {
+    const bundleJson = JSON.stringify(merged);
+    const values = {
+      draftId,
+      picklogText: merged.picklogText,
+      pickCount: merged.pickCount,
+      bundleJson,
+    };
+    if (!row) {
+      const inserted = await db
+        .insert(schema.draftCache)
+        .values(values)
+        .onConflictDoNothing()
+        .returning();
+      if (inserted.length) return null;
+      continue; // 先に別ワーカーが書いた。読み直して合流し直す
+    }
+    const updated = await db
+      .update(schema.draftCache)
+      .set({
         picklogText: merged.picklogText,
         pickCount: merged.pickCount,
         bundleJson,
         fetchedAt: new Date(),
-      },
-    });
-  return null;
+      })
+      .where(
+        and(
+          eq(schema.draftCache.draftId, draftId),
+          eq(schema.draftCache.bundleJson, row.bundleJson),
+        ),
+      )
+      .returning();
+    if (updated.length) return null;
+    // 保存値が変わっていた。読み直して合流し直す（完成バンドルなら次周で返す）
+  }
+  const rows = await db
+    .select()
+    .from(schema.draftCache)
+    .where(eq(schema.draftCache.draftId, draftId));
+  return parseCachedBundle(rows[0]?.bundleJson).complete ?? null;
 }
 
 function asRecord(v: unknown): Record<string, unknown> {
