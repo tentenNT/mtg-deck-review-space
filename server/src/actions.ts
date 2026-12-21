@@ -1,0 +1,707 @@
+import { defineAction, z, type ActionsModule, type Ctx } from "@hatch/space-sdk";
+import { desc, eq } from "drizzle-orm";
+import * as schema from "./schema";
+import { SEED_PICK_FLAGS, SEED_PICK_REVIEW, SEED_PICKLOG } from "./seedPick";
+
+// 初期サンプル（2026-12-20 RG 2勝3敗）。仕様どおり履歴第1号として一度だけ入れる。
+const SEED_DECK = `Deck
+1 Captain's Tutelage
+1 Dahar Master
+2 Munitions Enthusiast
+1 The Naked Time
+1 Perils of the Past
+2 Starfleet Security
+1 Common Goal
+1 Dathon and Picard at El-Adrel
+1 David and Carol Marcus, Creators
+1 Dominion Assault Force
+1 Dominion Supervisor
+1 Hologram Stalker
+2 I'm a Doctor, Not a . . .
+2 Photosynthetic Physician
+1 Saurian Explorer
+1 Cleveland Booker, Empath
+1 Dal R'El, Augment Orphan
+1 Class-F Shuttlecraft
+1 Cybernetic Specialist
+9 Mountain
+8 Forest
+
+Sideboard
+1 Federation Field Medic
+1 Shuttle Ace
+1 Test of Conviction
+1 Una Chin-Riley, Number One
+1 U.S.S. Excelsior, Cutting Edge
+1 Anthropological Mission
+1 Dominion Saboteur
+1 Cha'DIch Investigator
+1 Obsidian Order Operative
+1 Academy Instructor
+1 Captain's Tutelage
+1 The Naked Time
+1 Dathon and Picard at El-Adrel
+1 I'm a Doctor, Not a . . .
+1 Warp Speed
+1 Class-F Shuttlecraft
+1 Sickbay
+1 Sacred Foundry
+`;
+
+const SEED_JUDGMENT = `# 判定文 2026-12-20 TRK RG 2勝3敗
+
+総合 C+。カードパワー B-、カーブ C+、インタラクション D+、シナジー B-、マナ B-、フィニッシャー C-。
+
+敗因の切り分け：構築の問題が主で、運は副次的。無条件除去0枚（トロフィー中央値4枚に対し除去2枚）、自クリーチャー依存呪文6枚（中央値2枚）、序盤生物8枚（中央値10枚）で戦闘を強制できず、コンバットトリックが除去として機能しなかった。平均GIH 57.0%は環境平均56.1%を上回るが、トロフィー中央値58.0%には届かない。
+
+組み直し案：
+- 安定版［推奨］：ダソンとピカード、宇宙艦隊の保安部員1枚を抜き、いや、私は医者であって......3枚目とアカデミーの指導員を入れる。横展開でブロックを強制する
+- 除去スプラッシュ版：サイバネティクスの専門家と山1枚を抜き、最新鋭、U.S.S. エクセルシオールと聖なる鋳造所を入れる。白マナ源3つで安定性と引き換え
+
+次回への持ち帰り：除去は相手の同意なしに盤面を書き換える選択肢。トリックは相手が戦闘を避けられないときだけ除去になる。序盤生物の密度が先、トリックは後。
+`;
+
+const reviewSchema = z.object({
+  id: z.number(),
+  deckText: z.string(),
+  record: z.string(),
+  picklogText: z.string(),
+  pickFlags: z.string(),
+  pickReview: z.string(),
+  judgment: z.string(),
+  deckIndex: z.number(),
+  deckSummary: z.string(),
+  diffSummary: z.string(),
+  reviewDate: z.string(),
+});
+
+async function ensureSeed(ctx: Ctx): Promise<void> {
+  const db = ctx.db<typeof schema>();
+  const rows = await db.select().from(schema.meta).where(eq(schema.meta.key, "seeded_v1"));
+  if (rows.length === 0) {
+    await db.batch([
+      db.insert(schema.reviews).values({
+        deckText: SEED_DECK,
+        record: "2勝3敗",
+        picklogText: SEED_PICKLOG,
+        pickFlags: SEED_PICK_FLAGS,
+        pickReview: SEED_PICK_REVIEW,
+        judgment: SEED_JUDGMENT,
+        reviewDate: "2026-12-20",
+      }),
+      db.insert(schema.meta).values({ key: "seeded_v1", value: "1" }),
+      db.insert(schema.meta).values({ key: "pick_migrated_v1", value: "1" }),
+    ]);
+    return;
+  }
+  await migratePickData(ctx);
+}
+
+// 既存の履歴第1号（2026-12-20 RG）へピックログ・旗立て結果・ピックレビュー文を
+// 一度だけ移行する。レコードは更新のみで、履歴件数は変えない。
+// すでに入力がある欄は上書きしない。対象が削除済みなら何もしない。
+async function migratePickData(ctx: Ctx): Promise<void> {
+  const db = ctx.db<typeof schema>();
+  const done = await db.select().from(schema.meta).where(eq(schema.meta.key, "pick_migrated_v1"));
+  if (done.length > 0) return;
+  const rows = await db.select().from(schema.reviews).orderBy(schema.reviews.id);
+  const target = rows.find((r) => r.reviewDate === "2026-12-20" && r.record === "2勝3敗");
+  const mark = db.insert(schema.meta).values({ key: "pick_migrated_v1", value: "1" });
+  if (!target) {
+    await mark;
+    return;
+  }
+  const patch: Partial<typeof schema.reviews.$inferInsert> = {};
+  if (!target.picklogText) patch.picklogText = SEED_PICKLOG;
+  if (!target.pickFlags) patch.pickFlags = SEED_PICK_FLAGS;
+  if (!target.pickReview) patch.pickReview = SEED_PICK_REVIEW;
+  if (Object.keys(patch).length === 0) {
+    await mark;
+    return;
+  }
+  await db.batch([
+    db.update(schema.reviews).set(patch).where(eq(schema.reviews.id, target.id)),
+    mark,
+  ]);
+}
+
+
+// ドラフト／デッキ／イベント結果URL、またはdraft_id単体からdraft_idを抽出する。
+// デッキURL（/deck/<id>/<n>）ではdeck_indexも取り、主対象として優先する。
+function extractDraftRef(text: string): { draftId: string; deckIndex: number | null } | null {
+  const t = text.trim();
+  const deckM = t.match(/\/deck\/([0-9a-fA-F]{16,})\/(\d+)/);
+  if (deckM?.[1]) {
+    return { draftId: deckM[1].toLowerCase(), deckIndex: parseInt(deckM[2] ?? "0", 10) };
+  }
+  const m =
+    t.match(/\/(?:draft|picks|details|deck)\/([0-9a-fA-F]{16,})/) ??
+    t.match(/draft_id=([0-9a-fA-F]{16,})/);
+  if (m?.[1]) return { draftId: m[1].toLowerCase(), deckIndex: null };
+  if (/^[0-9a-fA-F]{16,}$/.test(t)) return { draftId: t.toLowerCase(), deckIndex: null };
+  return null;
+}
+
+const deckEntrySchema = z.object({
+  index: z.number(),
+  deckText: z.string(),
+  colors: z.string(),
+});
+const usageEntrySchema = z.object({
+  index: z.number(),
+  wins: z.number(),
+  losses: z.number(),
+});
+const diffCardSchema = z.object({ name: z.string(), count: z.number() });
+const diffEntrySchema = z.object({
+  from: z.number(),
+  to: z.number(),
+  out: z.array(diffCardSchema),
+  into: z.array(diffCardSchema),
+  swapped: z.number(),
+  major: z.boolean(),
+  majorReason: z.string(),
+});
+
+const fetchDraftResponse = z.object({
+  ok: z.boolean(),
+  draftId: z.string(),
+  cached: z.boolean(),
+  error: z.string(),
+  record: z.string(),
+  format: z.string(),
+  colors: z.string(),
+  provisional: z.boolean(),
+  mainDeckIndex: z.number(),
+  mainDeckSpecified: z.boolean(),
+  decks: z.array(deckEntrySchema),
+  usage: z.array(usageEntrySchema),
+  diffs: z.array(diffEntrySchema),
+  summaryLines: z.array(z.string()),
+  diffLines: z.array(z.string()),
+  picklogText: z.string(),
+  pickCount: z.number(),
+});
+type FetchDraftResult = z.infer<typeof fetchDraftResponse>;
+
+// キャッシュに保存する整形済み一式。アカウント系IDと試合内詳細
+// （drawn_cards、opening_hand、mulligan_hands等）は含めない。
+interface DraftBundle {
+  record: string;
+  format: string;
+  colors: string;
+  provisional: boolean;
+  defaultMainDeckIndex: number;
+  decks: z.infer<typeof deckEntrySchema>[];
+  usage: z.infer<typeof usageEntrySchema>[];
+  diffs: z.infer<typeof diffEntrySchema>[];
+  summaryLines: string[];
+  diffLines: string[];
+  picklogText: string;
+  pickCount: number;
+}
+
+function asRecord(v: unknown): Record<string, unknown> {
+  return v && typeof v === "object" && !Array.isArray(v) ? (v as Record<string, unknown>) : {};
+}
+function asArray(v: unknown): unknown[] {
+  return Array.isArray(v) ? v : [];
+}
+function asNum(v: unknown): number {
+  return typeof v === "number" && Number.isFinite(v) ? v : 0;
+}
+function asStr(v: unknown): string {
+  return typeof v === "string" ? v : "";
+}
+
+class FetchStop extends Error {
+  status: number;
+  constructor(status: number, message: string) {
+    super(message);
+    this.status = status;
+  }
+}
+
+// 17Landsへの取得は1回だけ。403・429・その他のエラーでは自動リトライしない。
+async function fetch17Json(path: string): Promise<unknown> {
+  let res: Response;
+  try {
+    res = await fetch(`https://www.17lands.com${path}`, {
+      headers: {
+        Accept: "application/json",
+        "User-Agent": "MTGDeckReviewSpace/1.0 (personal deck review; one fetch set per draft)",
+      },
+    });
+  } catch (e) {
+    throw new FetchStop(0, e instanceof Error ? e.message : String(e));
+  }
+  if (!res.ok) {
+    throw new FetchStop(res.status, `HTTP ${res.status}`);
+  }
+  return (await res.json()) as unknown;
+}
+
+// deck_links の各要素からdeck_indexを取り出す（URL文字列・数値・オブジェクトのいずれでも）。
+function deckIndicesFromLinks(links: unknown): number[] {
+  const out: number[] = [];
+  for (const link of asArray(links)) {
+    let idx: number | null = null;
+    if (typeof link === "number") idx = link;
+    else if (typeof link === "string") {
+      const m = link.match(/\/deck\/[0-9a-fA-F]{16,}\/(\d+)/) ?? link.match(/(\d+)\/?$/);
+      if (m?.[1]) idx = parseInt(m[1], 10);
+    } else if (link && typeof link === "object") {
+      const r = asRecord(link);
+      if (typeof r.deck_index === "number") idx = r.deck_index;
+      else if (typeof r.index === "number") idx = r.index;
+      else if (typeof r.url === "string") {
+        const m = r.url.match(/(\d+)\/?$/);
+        if (m?.[1]) idx = parseInt(m[1], 10);
+      }
+    }
+    if (idx !== null && !out.includes(idx)) out.push(idx);
+  }
+  return out.sort((a, b) => a - b);
+}
+
+// デッキJSONの groups＋cards からArena形式デッキリストを組み立てる。
+// groups は {Maindeck: [id...], Sideboard: [id...]} 形式と
+// [{name, cards: [id...]}] 形式の両方を受ける。
+function deckTextFromJson(data: Record<string, unknown>): { text: string; mainCounts: Map<string, number> } {
+  const cards = asRecord(data.cards);
+  const nameOf = (id: unknown): string => {
+    const c = asRecord(cards[String(id)]);
+    return asStr(c.name).trim();
+  };
+  const groupsRaw = data.groups;
+  const groupIds = (want: string): unknown[] => {
+    if (Array.isArray(groupsRaw)) {
+      for (const g of groupsRaw) {
+        const gr = asRecord(g);
+        if (asStr(gr.name).toLowerCase() === want.toLowerCase()) {
+          return asArray(gr.cards ?? gr.card_ids ?? gr.ids);
+        }
+      }
+      return [];
+    }
+    const groups = asRecord(groupsRaw);
+    for (const key of Object.keys(groups)) {
+      if (key.toLowerCase() === want.toLowerCase()) return asArray(groups[key]);
+    }
+    return [];
+  };
+  const countNames = (ids: unknown[]): Map<string, number> => {
+    const counts = new Map<string, number>();
+    for (const id of ids) {
+      const name = nameOf(id);
+      if (name) counts.set(name, (counts.get(name) ?? 0) + 1);
+    }
+    return counts;
+  };
+  const mainCounts = countNames(groupIds("Maindeck"));
+  const sideCounts = countNames(groupIds("Sideboard"));
+  const lines = ["Deck"];
+  for (const [name, n] of mainCounts) lines.push(`${n} ${name}`);
+  if (sideCounts.size) {
+    lines.push("", "Sideboard");
+    for (const [name, n] of sideCounts) lines.push(`${n} ${name}`);
+  }
+  return { text: lines.join("\n") + "\n", mainCounts };
+}
+
+function mainCountsFromDeckText(text: string): Map<string, number> {
+  const counts = new Map<string, number>();
+  let inSide = false;
+  for (const raw of text.split(/\r?\n/)) {
+    const line = raw.trim();
+    if (line.toLowerCase() === "sideboard") inSide = true;
+    if (inSide) continue;
+    const m = line.match(/^(\d+)\s+(.+)$/);
+    if (m) counts.set((m[2] ?? "").trim(), (counts.get((m[2] ?? "").trim()) ?? 0) + parseInt(m[1] ?? "0", 10));
+  }
+  return counts;
+}
+
+// ドラフトJSONをピックログ新形式へ変換する。
+function picklogFromDraftJson(data: unknown): { picklogText: string; pickCount: number } {
+  const picksRaw = asArray(asRecord(data).picks).map(asRecord);
+  const nameOf = (v: unknown) => asStr(asRecord(v).name).trim();
+  const picks = [...picksRaw].sort(
+    (a, b) => asNum(a.pack_number) - asNum(b.pack_number) || asNum(a.pick_number) - asNum(b.pick_number),
+  );
+  const lines: string[] = [];
+  let count = 0;
+  for (const pick of picks) {
+    const taken = nameOf(pick.pick);
+    if (!taken) continue;
+    count += 1;
+    const passed = asArray(pick.available).map(nameOf).filter(Boolean);
+    const idx = passed.indexOf(taken);
+    if (idx >= 0) passed.splice(idx, 1);
+    lines.push(`P${asNum(pick.pack_number) + 1}P${asNum(pick.pick_number) + 1} 取: ${taken}`);
+    if (passed.length) lines.push(`流: ${passed.join("、")}`);
+  }
+  return { picklogText: lines.length ? lines.join("\n") + "\n" : "", pickCount: count };
+}
+
+function fmtDiffCards(cards: { name: string; count: number }[]): string {
+  const shown = cards.slice(0, 6).map((c) => (c.count > 1 ? `${c.name} x${c.count}` : c.name));
+  const rest = cards.slice(6).reduce((a, c) => a + c.count, 0);
+  return shown.join("、") + (rest > 0 ? `、他${rest}枚` : "");
+}
+
+function mainColors(colors: string): string {
+  return [...colors].filter((c) => "WUBRG".includes(c)).sort().join("");
+}
+
+export const Actions = {
+  listReviews: defineAction({
+    description: "保存済みレビューを新しい順に一覧する（初回は2026-12-20のサンプルを履歴第1号として入れる）。",
+    request: z.object({}),
+    response: z.object({ reviews: z.array(reviewSchema) }),
+    async handler(ctx) {
+      await ensureSeed(ctx);
+      const db = ctx.db<typeof schema>();
+      const rows = await db.select().from(schema.reviews).orderBy(desc(schema.reviews.id));
+      return {
+        reviews: rows.map((r) => ({
+          id: r.id,
+          deckText: r.deckText,
+          record: r.record,
+          picklogText: r.picklogText,
+          pickFlags: r.pickFlags,
+          pickReview: r.pickReview,
+          judgment: r.judgment,
+          deckIndex: r.deckIndex,
+          deckSummary: r.deckSummary,
+          diffSummary: r.diffSummary,
+          reviewDate: r.reviewDate,
+        })),
+      };
+    },
+  }),
+
+  fetchDraft: defineAction({
+    description:
+      "17Landsのドラフト／デッキ／イベント結果URLから、イベント結果・デッキ全件・ピックログをサーバー側で取得する（draft_id単位でキャッシュし再取得しない）。",
+    request: z.object({ url: z.string().trim().min(1).max(500) }),
+    response: fetchDraftResponse,
+    async handler(ctx, args): Promise<FetchDraftResult> {
+      const retryGuide = "時間を置いて再試行してください。";
+      const fail = (error: string): FetchDraftResult => ({
+        ok: false,
+        draftId: "",
+        cached: false,
+        error,
+        record: "",
+        format: "",
+        colors: "",
+        provisional: false,
+        mainDeckIndex: -1,
+        mainDeckSpecified: false,
+        decks: [],
+        usage: [],
+        diffs: [],
+        summaryLines: [],
+        diffLines: [],
+        picklogText: "",
+        pickCount: 0,
+      });
+      const ref = extractDraftRef(args.url);
+      if (!ref) {
+        return fail(
+          "URLからdraft_idを読み取れませんでした。https://www.17lands.com/deck/<draft_id>/2 、/details/<draft_id> 、/draft/<draft_id>/1/1 のいずれか、またはdraft_id単体を貼ってください。" +
+            retryGuide,
+        );
+      }
+      const { draftId, deckIndex: specifiedIndex } = ref;
+      const db = ctx.db<typeof schema>();
+      const cachedRows = await db
+        .select()
+        .from(schema.draftCache)
+        .where(eq(schema.draftCache.draftId, draftId));
+      const cachedRow = cachedRows[0];
+
+      const respond = (bundle: DraftBundle, cached: boolean): FetchDraftResult => {
+        const specified =
+          specifiedIndex !== null && bundle.decks.some((d) => d.index === specifiedIndex);
+        return {
+          ok: true,
+          draftId,
+          cached,
+          error: "",
+          record: bundle.record,
+          format: bundle.format,
+          colors: bundle.colors,
+          provisional: bundle.provisional,
+          mainDeckIndex: specified ? (specifiedIndex as number) : bundle.defaultMainDeckIndex,
+          mainDeckSpecified: specified,
+          decks: bundle.decks,
+          usage: bundle.usage,
+          diffs: bundle.diffs,
+          summaryLines: bundle.summaryLines,
+          diffLines: bundle.diffLines,
+          picklogText: bundle.picklogText,
+          pickCount: bundle.pickCount,
+        };
+      };
+
+      if (cachedRow?.bundleJson) {
+        try {
+          const bundle = JSON.parse(cachedRow.bundleJson) as DraftBundle;
+          if (bundle.decks?.length) return respond(bundle, true);
+        } catch {
+          // 壊れたキャッシュは無視して取得し直す
+        }
+      }
+
+      try {
+        // 1. イベント結果
+        const detailsJson = asRecord(await fetch17Json(`/data/event_details?draft_id=${draftId}`));
+        const metadata = asRecord(detailsJson.metadata);
+        const matchResults = asArray(asRecord(detailsJson.details).match_results).map(asRecord);
+        const wins = asNum(metadata.wins);
+        const losses = asNum(metadata.losses);
+        const format = asStr(metadata.format);
+        const colors = asStr(metadata.deck_colors);
+        let indices = deckIndicesFromLinks(metadata.deck_links);
+        if (!indices.length) indices = [0];
+
+        // 試合ごとの使用デッキ（未サイドボード構成 = game_results[0]）と勝敗。
+        // アカウント系ID・試合内詳細は取り出さない。
+        const usageMap = new Map<number, { wins: number; losses: number }>();
+        let lastDeckIndex: number | null = null;
+        let incomplete = false;
+        for (const match of matchResults) {
+          const games = asArray(match.game_results).map(asRecord);
+          const first = games[0];
+          const di = first && typeof first.deck_index === "number" ? first.deck_index : null;
+          if (di === null) continue;
+          lastDeckIndex = di;
+          if (typeof match.won !== "boolean") {
+            incomplete = true;
+            continue;
+          }
+          const u = usageMap.get(di) ?? { wins: 0, losses: 0 };
+          if (match.won) u.wins += 1;
+          else u.losses += 1;
+          usageMap.set(di, u);
+        }
+        const usage = indices.map((index) => ({
+          index,
+          wins: usageMap.get(index)?.wins ?? 0,
+          losses: usageMap.get(index)?.losses ?? 0,
+        }));
+        // 進行中：未完了の試合がある、または7勝・3敗のどちらにも達していない。
+        const provisional = incomplete || (wins < 7 && losses < 3);
+
+        // 2. デッキ全件
+        const decks: DraftBundle["decks"] = [];
+        for (const index of indices) {
+          const deckJson = asRecord(
+            await fetch17Json(`/api/deck/draft/?draft_id=${draftId}&deck_index=${index}`),
+          );
+          const data = asRecord(deckJson.data ?? deckJson);
+          const { text } = deckTextFromJson(data);
+          const eventInfo = asRecord(data.event_info);
+          decks.push({ index, deckText: text, colors: asStr(eventInfo.deck_colors) || colors });
+        }
+        if (!decks.some((d) => d.deckText.trim() !== "Deck")) {
+          return fail(
+            "デッキリストを読み取れませんでした。URLが自分のドラフトのものか確認してください。" + retryGuide,
+          );
+        }
+
+        // 3. ドラフト（ピックログ）。既存キャッシュにピックログがあれば再取得しない。
+        let picklogText = cachedRow?.picklogText ?? "";
+        let pickCount = cachedRow?.pickCount ?? 0;
+        if (!picklogText) {
+          const draftJson = await fetch17Json(`/data/draft?draft_id=${draftId}`);
+          const converted = picklogFromDraftJson(draftJson);
+          picklogText = converted.picklogText;
+          pickCount = converted.pickCount;
+        }
+
+        // 差分サマリー（連続するデッキ間のメインデッキ入れ替え）。
+        const diffs: DraftBundle["diffs"] = [];
+        for (let i = 1; i < decks.length; i++) {
+          const prev = decks[i - 1];
+          const cur = decks[i];
+          if (!prev || !cur) continue;
+          const prevCounts = mainCountsFromDeckText(prev.deckText);
+          const curCounts = mainCountsFromDeckText(cur.deckText);
+          const out: { name: string; count: number }[] = [];
+          const into: { name: string; count: number }[] = [];
+          for (const [name, n] of prevCounts) {
+            const d = n - (curCounts.get(name) ?? 0);
+            if (d > 0) out.push({ name, count: d });
+          }
+          for (const [name, n] of curCounts) {
+            const d = n - (prevCounts.get(name) ?? 0);
+            if (d > 0) into.push({ name, count: d });
+          }
+          const swapped = Math.max(
+            out.reduce((a, c) => a + c.count, 0),
+            into.reduce((a, c) => a + c.count, 0),
+          );
+          const colorChanged = mainColors(prev.colors) !== mainColors(cur.colors);
+          const major = swapped >= 6 || colorChanged;
+          const majorReason = major
+            ? [
+                swapped >= 6 ? `入れ替え${swapped}枚` : "",
+                colorChanged ? `主色 ${prev.colors || "?"}→${cur.colors || "?"}` : "",
+              ]
+                .filter(Boolean)
+                .join("、")
+            : "";
+          diffs.push({ from: prev.index, to: cur.index, out, into, swapped, major, majorReason });
+        }
+
+        const multi = decks.length > 1;
+        const summaryLines = multi
+          ? usage.map(
+              (u) => `デッキ${u.index}: ${u.wins}勝${u.losses}敗（${u.wins + u.losses}試合）`,
+            )
+          : [];
+        const diffLines: string[] = [];
+        if (multi) {
+          for (const d of diffs) {
+            diffLines.push(
+              d.swapped === 0
+                ? `デッキ${d.from}→${d.to}: 入れ替えなし`
+                : `デッキ${d.from}→${d.to}: out ${fmtDiffCards(d.out)} / in ${fmtDiffCards(d.into)}`,
+            );
+            if (d.major) {
+              diffLines.push(`大幅な組み直し: デッキ${d.from}→${d.to}（${d.majorReason}）。敗因はデッキごとに帰属させること`);
+            }
+          }
+        }
+
+        const bundle: DraftBundle = {
+          record: `${wins}勝${losses}敗`,
+          format,
+          colors,
+          provisional,
+          defaultMainDeckIndex:
+            lastDeckIndex !== null && decks.some((d) => d.index === lastDeckIndex)
+              ? lastDeckIndex
+              : (decks[decks.length - 1]?.index ?? 0),
+          decks,
+          usage,
+          diffs,
+          summaryLines,
+          diffLines,
+          picklogText,
+          pickCount,
+        };
+        await db
+          .insert(schema.draftCache)
+          .values({ draftId, picklogText, pickCount, bundleJson: JSON.stringify(bundle) })
+          .onConflictDoUpdate({
+            target: schema.draftCache.draftId,
+            set: { picklogText, pickCount, bundleJson: JSON.stringify(bundle), fetchedAt: new Date() },
+          });
+        return respond(bundle, false);
+      } catch (e) {
+        const now = new Intl.DateTimeFormat("ja-JP", {
+          timeZone: "Asia/Tokyo",
+          dateStyle: "medium",
+          timeStyle: "short",
+        }).format(new Date());
+        if (e instanceof FetchStop) {
+          const hint =
+            e.status === 404
+              ? "このdraft_idのドラフトが見つかりませんでした。URLが正しいか確認してください。"
+              : e.status === 403 || e.status === 429
+                ? "17Lands側で接続が制限されています。時間をおいてから再試行してください（自動リトライはしていません）。"
+                : "17Landsから取得できませんでした。";
+          return fail(`${hint}（${e.message}、${now}）${retryGuide}`);
+        }
+        return fail(`取得中にエラーが起きました（${now}）。${retryGuide}`);
+      }
+    },
+  }),
+
+  saveReview: defineAction({
+    description: "デッキリスト・勝敗・ピックログを新しいレビューとして履歴に保存する。",
+    request: z.object({
+      deckText: z.string().trim().min(1).max(20000),
+      record: z.string().max(50).default(""),
+      picklogText: z.string().max(20000).default(""),
+      pickFlags: z.string().max(5000).default(""),
+      deckIndex: z.number().int().min(-1).max(99).default(-1),
+      deckSummary: z.string().max(5000).default(""),
+      diffSummary: z.string().max(5000).default(""),
+      reviewDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
+    }),
+    response: z.object({ id: z.number() }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const [inserted] = await db
+        .insert(schema.reviews)
+        .values({
+          deckText: args.deckText,
+          record: args.record,
+          picklogText: args.picklogText,
+          pickFlags: args.pickFlags,
+          deckIndex: args.deckIndex,
+          deckSummary: args.deckSummary,
+          diffSummary: args.diffSummary,
+          judgment: "",
+          reviewDate: args.reviewDate,
+        })
+        .returning();
+      if (!inserted) throw new Error("保存に失敗しました");
+      ctx.invalidateQueries();
+      return { id: inserted.id };
+    },
+  }),
+
+  saveJudgment: defineAction({
+    description: "指定レビューの判定文を保存（上書き）する。",
+    request: z.object({
+      id: z.number().int().positive(),
+      judgment: z.string().max(50000),
+    }),
+    response: z.object({ ok: z.boolean() }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      await db
+        .update(schema.reviews)
+        .set({ judgment: args.judgment })
+        .where(eq(schema.reviews.id, args.id));
+      ctx.invalidateQueries();
+      return { ok: true };
+    },
+  }),
+
+  savePickReview: defineAction({
+    description: "指定レビューのピックレビュー文を保存（上書き）する。",
+    request: z.object({
+      id: z.number().int().positive(),
+      pickReview: z.string().max(50000),
+    }),
+    response: z.object({ ok: z.boolean() }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      await db
+        .update(schema.reviews)
+        .set({ pickReview: args.pickReview })
+        .where(eq(schema.reviews.id, args.id));
+      ctx.invalidateQueries();
+      return { ok: true };
+    },
+  }),
+
+  deleteReview: defineAction({
+    description: "指定レビューを履歴から削除する。",
+    request: z.object({ id: z.number().int().positive() }),
+    response: z.object({ ok: z.boolean() }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      await db.delete(schema.reviews).where(eq(schema.reviews.id, args.id));
+      ctx.invalidateQueries();
+      return { ok: true };
+    },
+  }),
+} satisfies ActionsModule;

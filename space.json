@@ -1,0 +1,8 @@
+{
+  "description": "An MTG Limited deck review tool that analyzes a pasted decklist against 17Lands trophy-deck data and produces a compact judgment packet in Japanese.",
+  "entry": "client/dist/index.html",
+  "name": "MTGデッキレビュー",
+  "platformVersion": 33,
+  "runtime": "typescript",
+  "slug": "mtgdetukirebiyu"
+}

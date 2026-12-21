@@ -1,0 +1,41 @@
+{
+  "version": "7",
+  "dialect": "sqlite",
+  "entries": [
+    {
+      "idx": 0,
+      "version": "6",
+      "when": 1797774402134,
+      "tag": "0001_initial",
+      "breakpoints": true
+    },
+    {
+      "idx": 1,
+      "version": "6",
+      "when": 1797774402134,
+      "tag": "0002_reviews_table",
+      "breakpoints": true
+    },
+    {
+      "idx": 2,
+      "version": "6",
+      "when": 1797782683243,
+      "tag": "0003_add_pick_flags_and_pick_review",
+      "breakpoints": true
+    },
+    {
+      "idx": 3,
+      "version": "6",
+      "when": 1797783154952,
+      "tag": "0004_add_draft_picklog_cache",
+      "breakpoints": true
+    },
+    {
+      "idx": 4,
+      "version": "6",
+      "when": 1797828100040,
+      "tag": "0005_add_deck_usage_and_fetch_bundle_cache",
+      "breakpoints": true
+    }
+  ]
+}

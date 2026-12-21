@@ -1,0 +1,711 @@
+// packet.py / picklog.py / deck_review.py の計算をJSで再現したもの。
+// データは埋め込みの precompute.json（TRK 341カード、トロフィーテンプレート等）。
+// カードの roles / synergy は Scryfall Tagger（oracle-tags）を主、
+// オラクルテキストのヒューリスティックを補として再計算した併用版。
+import precompute from "./assets/precompute.json";
+
+export interface CardInfo {
+  name_ja: string | null;
+  cost: string;
+  cmc: number;
+  colors: string;
+  rarity: string;
+  type: string;
+  creature: boolean;
+  spacecraft: boolean;
+  land: boolean;
+  roles: string[];
+  synergy: string[];
+  // Scryfall Tagger の oracle タグ原文（roles / synergy の算出元）。
+  tagger: string[];
+  gih: number;
+  gih_n: number;
+  iih: number;
+  arch_gih: Record<string, number>;
+  power_int: number | null;
+  toughness_int: number | null;
+  evasion: boolean;
+}
+
+interface Template {
+  n: number;
+  creatures: number;
+  removal: number;
+  tricks: number;
+  dependent: number;
+  lands: number;
+  two_drop_creatures: number;
+  early_creatures: number;
+  evasion: number;
+  early_power_ge3: number;
+  avg_gih: number;
+}
+
+interface Precompute {
+  dataset: string;
+  catalog: string;
+  format_mean_gih: number;
+  cards: Record<string, CardInfo>;
+  templates: Record<string, Template>;
+  inclusion: Record<string, Record<string, number>>;
+  premium_removal: Record<string, { name: string; gih: number }[]>;
+  signposts: Record<string, string[]>;
+  archetype_wr: Record<string, { wr: number; games: number }>;
+}
+
+const PRE = precompute as unknown as Precompute;
+export const DATASET = PRE.dataset;
+export const CATALOG = PRE.catalog;
+export const FORMAT_MEAN_GIH = PRE.format_mean_gih;
+
+const BASICS: Record<string, string> = {
+  Plains: "W",
+  Island: "U",
+  Swamp: "B",
+  Mountain: "R",
+  Forest: "G",
+};
+export const BASIC_JA: Record<string, string> = {
+  Plains: "平地",
+  Island: "島",
+  Swamp: "沼",
+  Mountain: "山",
+  Forest: "森",
+};
+
+export function normalize(name: string): string {
+  let n = name.trim().toLowerCase();
+  n = n.replace(/\s+/g, " ");
+  // 三点リーダ表記ゆれ（"..." / ". . ." / "…"）を同一形へ正規化する。
+  n = n.replace(/\s*(?:\.\s*){3}/g, " . . .").replace(/\s*…/g, " . . .");
+  return n.trim();
+}
+
+const BY_NORM: Record<string, string> = {};
+for (const name of Object.keys(PRE.cards)) BY_NORM[normalize(name)] = name;
+
+export function resolve(name: string): string | undefined {
+  if (name in PRE.cards) return name;
+  return BY_NORM[normalize(name)];
+}
+
+export function parseDecklist(text: string): { main: [string, number][]; side: [string, number][] } {
+  const main: [string, number][] = [];
+  const side: [string, number][] = [];
+  let section: "main" | "side" = "main";
+  for (const raw of text.split(/\r?\n/)) {
+    const line = raw.trim();
+    if (!line) continue;
+    if (line.toLowerCase() === "deck") {
+      section = "main";
+      continue;
+    }
+    if (line.toLowerCase() === "sideboard") {
+      section = "side";
+      continue;
+    }
+    const m = line.match(/^(\d+)\s+(.+)$/);
+    if (!m) continue;
+    const entry: [string, number] = [(m[2] ?? "").trim(), parseInt(m[1] ?? "0", 10)];
+    (section === "main" ? main : side).push(entry);
+  }
+  return { main, side };
+}
+
+function comb(n: number, k: number): number {
+  if (k < 0 || k > n) return 0;
+  let r = 1;
+  for (let i = 0; i < k; i++) r = (r * (n - i)) / (i + 1);
+  return r;
+}
+
+export interface CardRow {
+  name: string;
+  count: number;
+  info: CardInfo;
+  archGih: number | null;
+  inclusion: number;
+}
+
+export interface Analysis {
+  pair: string;
+  record: string;
+  spells: number;
+  lands: number;
+  landNames: Record<string, number>;
+  curve: [number, number][];
+  creatures: number;
+  removal: number;
+  tricks: number;
+  dependent: number;
+  twoDrop: number;
+  earlyCreatures: number;
+  evasion: number;
+  earlyPowerGe3: number;
+  avgGih: number;
+  pOpen: number;
+  synergy: [string, number][];
+  signposts: string[];
+  haveSignposts: string[];
+  flags: string[];
+  missing: string[];
+  rows: CardRow[];
+  staples: { name: string; rate: number; info: CardInfo }[];
+  sideCandidates: CardRow[];
+  splashCandidates: CardRow[];
+  premiumRemoval: { color: string; items: { name: string; gih: number }[] }[];
+  template: Template | undefined;
+  archetypeWr: number | undefined;
+  picklogFlags: string[];
+  pick: PickAnalysis | null;
+  // デッキ使用節の行（主対象・使用サマリー・差分）。単一デッキでは空。
+  deckSection: string[];
+}
+
+export interface PickFlag {
+  label: string;
+  taken: string;
+  takenGih: number;
+  passed: string;
+  passedGih: number;
+  diff: number;
+  reasons: string[];
+  line: string;
+}
+
+export interface PassedOwnRemoval {
+  label: string;
+  taken: string;
+  name: string;
+  gih: number;
+}
+
+export interface PickAnalysis {
+  total: number;
+  packTop: number;
+  inColorTop: number;
+  inColorTotal: number;
+  flags: PickFlag[];
+  passedOwnRemoval: PassedOwnRemoval[];
+  passedOwnRemovalScenes: number;
+  advice: string[];
+}
+
+export function jaName(name: string): string {
+  return PRE.cards[name]?.name_ja ?? name;
+}
+
+export function dispName(name: string): string {
+  const ja = PRE.cards[name]?.name_ja;
+  return ja ? `${ja}(${name})` : `${name}［英語名］`;
+}
+
+
+// Python の format(x, ".1f") と同じ丸め（2進浮動小数点の正確な値に対する偶数丸め）。
+export function fmt1(v: number): string {
+  const sign = v < 0 ? "-" : "";
+  const s = Math.abs(v).toFixed(20);
+  const [intPart = "0", fracPart = ""] = s.split(".");
+  const tenth = Number(fracPart[0] ?? "0");
+  const rest = fracPart.slice(1);
+  let up = false;
+  if (rest > "5000000000000000000") up = true;
+  else if (rest === "5000000000000000000") up = tenth % 2 === 1;
+  let units = Number(intPart) * 10 + tenth + (up ? 1 : 0);
+  const whole = Math.floor(units / 10);
+  units = units % 10;
+  return `${sign}${whole}.${units}`;
+}
+
+// Python の format(x, ".0f") と同じ丸め（偶数丸め）。採用率%の表示に使う。
+export function fmt0(v: number): string {
+  const sign = v < 0 ? "-" : "";
+  const s = Math.abs(v).toFixed(20);
+  const [intPart = "0", fracPart = ""] = s.split(".");
+  let n = Number(intPart);
+  if (fracPart > "50000000000000000000") n += 1;
+  else if (fracPart === "50000000000000000000" && n % 2 === 1) n += 1;
+  return `${sign}${n}`;
+}
+
+const REMOVAL_ROLES = new Set(["removal", "removal_conditional", "bite"]);
+const TRICK_ROLES = new Set(["trick", "aura_trick"]);
+const DEPENDENT_ROLES = new Set(["trick", "aura_trick", "bite"]);
+
+export function analyze(
+  deckText: string,
+  record: string,
+  picklogText: string,
+  deckSection: string[] = [],
+): Analysis {
+  const { main, side: sideList } = parseDecklist(deckText);
+  const spells: [string, number][] = [];
+  let lands = 0;
+  const missing: string[] = [];
+  const landNames: Record<string, number> = {};
+  for (const [name, n] of main) {
+    if (name in BASICS) {
+      lands += n;
+      landNames[name] = (landNames[name] ?? 0) + n;
+      continue;
+    }
+    const r = resolve(name);
+    if (r === undefined) {
+      missing.push(name);
+      continue;
+    }
+    const info = PRE.cards[r];
+    if (info?.land) {
+      lands += n;
+      landNames[r] = (landNames[r] ?? 0) + n;
+    } else {
+      spells.push([r, n]);
+    }
+  }
+  const side: [string, number][] = [];
+  for (const [name, n] of sideList) {
+    const r = resolve(name);
+    if (r !== undefined) side.push([r, n]);
+  }
+
+  const colorCounts: Record<string, number> = {};
+  for (const [name, n] of spells) {
+    for (const c of PRE.cards[name]?.colors ?? "") {
+      colorCounts[c] = (colorCounts[c] ?? 0) + n;
+    }
+  }
+  const top2 = Object.keys(colorCounts)
+    .sort((a, b) => (colorCounts[b] ?? 0) - (colorCounts[a] ?? 0))
+    .slice(0, 2);
+  const pair = top2.sort((a, b) => "WUBRG".indexOf(a) - "WUBRG".indexOf(b)).join("");
+  const tmpl = PRE.templates[pair];
+  const wr = PRE.archetype_wr[pair];
+
+  let creatures = 0;
+  let removal = 0;
+  let tricks = 0;
+  let dependent = 0;
+  let twoDrop = 0;
+  let earlyCreatures = 0;
+  let evasion = 0;
+  let earlyPowerGe3 = 0;
+  const curveMap: Record<number, number> = {};
+  let gihSum = 0;
+  let gihW = 0;
+  const syn: Record<string, number> = {};
+  const incl = PRE.inclusion[pair] ?? {};
+  const rows: CardRow[] = [];
+
+  for (const [name, n] of spells) {
+    const info = PRE.cards[name];
+    if (!info) continue;
+    curveMap[info.cmc] = (curveMap[info.cmc] ?? 0) + n;
+    if (info.creature) {
+      creatures += n;
+      if (info.cmc === 2) twoDrop += n;
+      if (info.cmc <= 3) {
+        earlyCreatures += n;
+        if (info.power_int !== null && info.power_int >= 3) earlyPowerGe3 += n;
+      }
+      if (info.evasion) evasion += n;
+    }
+    const roles = new Set(info.roles);
+    if ([...roles].some((r) => REMOVAL_ROLES.has(r))) removal += n;
+    if ([...roles].some((r) => TRICK_ROLES.has(r))) tricks += n;
+    if ([...roles].some((r) => DEPENDENT_ROLES.has(r)) && !info.creature) dependent += n;
+    for (const s of info.synergy) syn[s] = (syn[s] ?? 0) + n;
+    gihSum += info.gih * n;
+    gihW += n;
+    rows.push({
+      name,
+      count: n,
+      info,
+      archGih: info.arch_gih[pair] ?? null,
+      inclusion: incl[name] ?? 0,
+    });
+  }
+  const avgGih = gihW ? gihSum / gihW : 0;
+  const spellCount = spells.reduce((a, [, n]) => a + n, 0);
+  const deckSize = spellCount + lands;
+  const pOpen = deckSize >= 7 ? 1 - comb(deckSize - twoDrop, 7) / comb(deckSize, 7) : 0;
+
+  const flags: string[] = [];
+  if (tmpl && removal <= tmpl.removal - 2) flags.push(`除去不足: ${removal}枚 vs 中央値${tmpl.removal}`);
+  if (dependent >= 5) flags.push(`自クリーチャー依存過多: ${dependent}枚`);
+  if (tmpl && twoDrop < tmpl.two_drop_creatures)
+    flags.push(`2マナ生物不足: ${twoDrop}枚 vs 中央値${tmpl.two_drop_creatures}`);
+  if ((syn["landfall_payoff"] ?? 0) >= 2 && (syn["landfall_enabler"] ?? 0) <= 2)
+    flags.push(`土地落下: 報酬${syn["landfall_payoff"]}に対し誘発源${syn["landfall_enabler"] ?? 0}`);
+  if (
+    tmpl &&
+    (earlyCreatures <= (tmpl.early_creatures ?? 99) - 2 || evasion <= (tmpl.evasion ?? 99) - 2)
+  )
+    flags.push(
+      `戦闘強制圧力不足: 序盤生物${earlyCreatures}（中央値${tmpl.early_creatures}）/ 回避${evasion}（中央値${tmpl.evasion}）`,
+    );
+  if (missing.length) flags.push(`照合不可: ${missing.join(", ")}`);
+
+  const have = new Set(spells.map(([nm]) => nm));
+  const staples = Object.entries(incl)
+    .filter(([nm, r]) => r >= 0.4 && !have.has(nm) && PRE.cards[nm])
+    .sort((a, b) => b[1] - a[1])
+    .slice(0, 5)
+    .map(([nm, r]) => ({ name: nm, rate: r, info: PRE.cards[nm] as CardInfo }));
+
+  const pairSet = new Set(pair.split(""));
+  const toRow = ([nm, n]: [string, number]): CardRow => {
+    const info = PRE.cards[nm] as CardInfo;
+    return { name: nm, count: n, info, archGih: info.arch_gih[pair] ?? null, inclusion: incl[nm] ?? 0 };
+  };
+  const sideCandidates = side
+    .filter(([nm]) => {
+      const info = PRE.cards[nm];
+      return info && [...info.colors].every((c) => pairSet.has(c)) && !info.land;
+    })
+    .map(toRow)
+    .sort((a, b) => b.info.gih - a.info.gih)
+    .slice(0, 6);
+  const splashCandidates = side
+    .filter(([nm]) => {
+      const info = PRE.cards[nm];
+      return (
+        info &&
+        info.colors.length > 0 &&
+        ![...info.colors].every((c) => pairSet.has(c)) &&
+        info.roles.some((r) => REMOVAL_ROLES.has(r))
+      );
+    })
+    .map(toRow);
+
+  const sp = PRE.signposts[pair] ?? [];
+  const pick = picklogText.trim()
+    ? analyzePicks(picklogText, pair, flags.some((f) => f.startsWith("除去不足")))
+    : null;
+
+  return {
+    pair,
+    record,
+    spells: spellCount,
+    lands,
+    landNames,
+    curve: Object.entries(curveMap)
+      .map(([k, v]) => [Number(k), v] as [number, number])
+      .sort((a, b) => a[0] - b[0]),
+    creatures,
+    removal,
+    tricks,
+    dependent,
+    twoDrop,
+    earlyCreatures,
+    evasion,
+    earlyPowerGe3,
+    avgGih,
+    pOpen,
+    synergy: Object.entries(syn).sort((a, b) => b[1] - a[1]),
+    signposts: sp.map(jaName),
+    haveSignposts: sp.filter((s) => have.has(s)).map(jaName),
+    flags,
+    missing,
+    rows: [...rows].sort((a, b) => a.info.gih - b.info.gih),
+    staples,
+    sideCandidates,
+    splashCandidates,
+    premiumRemoval: pair.split("").map((c) => ({ color: c, items: PRE.premium_removal[c] ?? [] })),
+    template: tmpl,
+    archetypeWr: wr?.wr,
+    picklogFlags: pick ? pick.flags.map((f) => f.line) : [],
+    pick,
+    deckSection,
+  };
+}
+
+const BASIC_LANDS = new Set(["Plains", "Island", "Swamp", "Mountain", "Forest", "Wastes"]);
+
+interface ParsedPick {
+  pack: number;
+  pick: number;
+  taken: string;
+  passedRaw: string;
+}
+
+function parsePicklog(text: string): ParsedPick[] {
+  const picks: ParsedPick[] = [];
+  let cur: ParsedPick | null = null;
+  for (const raw of text.split(/\r?\n/)) {
+    const line = raw.trim();
+    const m = line.match(/^P(\d+)P(\d+)\s*(?:取[:：])?\s*(.+)$/);
+    if (m) {
+      cur = {
+        pack: parseInt(m[1] ?? "0", 10),
+        pick: parseInt(m[2] ?? "0", 10),
+        taken: (m[3] ?? "").trim(),
+        passedRaw: "",
+      };
+      picks.push(cur);
+      continue;
+    }
+    const m2 = line.match(/^流[:：]\s*(.+)$/);
+    if (m2 && cur) cur.passedRaw = (m2[1] ?? "").trim();
+  }
+  return picks;
+}
+
+// 新形式は「、」区切り。旧形式（カンマ区切り）は断片を再結合して解決し、
+// カンマ入りカード名（70,000 Light-Years from Home 等）を壊さない。
+// 正本は ~/workspace/mtg-deck-eval-2026-12-20/picklog.py の split_passed。
+function splitPassed(raw: string): string[] {
+  if (!raw) return [];
+  if (raw.includes("、")) {
+    return raw
+      .split("、")
+      .map((s) => s.trim())
+      .filter(Boolean);
+  }
+  const out: string[] = [];
+  let buf = "";
+  for (const frag of raw.split(", ")) {
+    buf = buf ? `${buf}, ${frag}` : frag;
+    if (resolve(buf) !== undefined) {
+      out.push(buf);
+      buf = "";
+    }
+  }
+  if (buf) out.push(buf);
+  return out;
+}
+
+// ピック考慮の集計・旗立て・規則ベースのアドバイス文。
+// 旗立て規則は picklog.py と一致させる: 流した除去が取ったカード+3pp以上、
+// 流した最上位が+5pp以上、最大8件。基本土地は比較から除外する。
+export function analyzePicks(text: string, pair: string, deckRemovalShort: boolean): PickAnalysis {
+  const gih = (name: string) => PRE.cards[name]?.gih ?? 0;
+  const pairSet = new Set(pair.split(""));
+  const inColor = (name: string) =>
+    [...(PRE.cards[name]?.colors ?? "")].every((c) => pairSet.has(c));
+
+  let total = 0;
+  let packTop = 0;
+  let inColorTop = 0;
+  let inColorTotal = 0;
+  const flagged: PickFlag[] = [];
+  const passedOwnRemoval: PassedOwnRemoval[] = [];
+
+  for (const p of parsePicklog(text)) {
+    const taken = resolve(p.taken);
+    if (taken === undefined) continue;
+    const label = `P${p.pack}P${p.pick}`;
+    const passed = splitPassed(p.passedRaw)
+      .map((x) => resolve(x))
+      .filter((r): r is string => r !== undefined && !BASIC_LANDS.has(r));
+    total += 1;
+    if (passed.every((x) => gih(taken) >= gih(x))) packTop += 1;
+    if (inColor(taken)) {
+      inColorTotal += 1;
+      if (passed.filter(inColor).every((x) => gih(taken) >= gih(x))) inColorTop += 1;
+    }
+    // 流した自色除去は、環境平均GIH以上のものだけを「実質的な場面」として数える。
+    for (const cand of passed) {
+      const info = PRE.cards[cand];
+      if (
+        info &&
+        inColor(cand) &&
+        info.roles.some((r) => REMOVAL_ROLES.has(r)) &&
+        gih(cand) >= FORMAT_MEAN_GIH
+      ) {
+        passedOwnRemoval.push({ label, taken, name: cand, gih: gih(cand) });
+      }
+    }
+    if (BASIC_LANDS.has(taken) || !passed.length) continue;
+    const best = passed.reduce((a, b) => (gih(b) > gih(a) ? b : a));
+    const reasons: string[] = [];
+    const reasonCards: string[] = [];
+    for (const cand of passed) {
+      const info = PRE.cards[cand];
+      if (info && info.roles.some((r) => REMOVAL_ROLES.has(r)) && gih(cand) >= gih(taken) + 0.03) {
+        reasons.push(`流した除去 ${jaName(cand)} GIH${fmt1(gih(cand) * 100)}`);
+        reasonCards.push(cand);
+      }
+    }
+    if (gih(best) >= gih(taken) + 0.05) {
+      reasons.push(`流した最上位 ${jaName(best)} GIH${fmt1(gih(best) * 100)}`);
+      reasonCards.push(best);
+    }
+    if (reasons.length) {
+      const rep = reasonCards.reduce((a, b) => (gih(b) > gih(a) ? b : a));
+      flagged.push({
+        label,
+        taken,
+        takenGih: gih(taken),
+        passed: rep,
+        passedGih: gih(rep),
+        diff: gih(rep) - gih(taken),
+        reasons,
+        line: `${label} 取 ${jaName(taken)} GIH${fmt1(gih(taken) * 100)} / ${reasons.join("、")}`,
+      });
+    }
+  }
+
+  flagged.sort((a, b) => b.diff - a.diff);
+  const flags = flagged.slice(0, 8);
+  const scenes = new Set(passedOwnRemoval.map((x) => x.label)).size;
+
+  const advice: string[] = [];
+  if (total === 0) {
+    advice.push(
+      "ピックログを照合できませんでした。",
+    );
+  } else {
+    advice.push(
+      `パック内GIH1位を${packTop}/${total}回、自色（${pair || "色不明"}）内1位を${inColorTop}/${inColorTotal}回取っています。`,
+    );
+    const removalHead = `自色除去（環境平均GIH${fmt1(FORMAT_MEAN_GIH * 100)}%以上）を流した場面は${scenes}件です。`;
+    if (deckRemovalShort && scenes <= 3) {
+      advice.push(
+        `${removalHead}デッキの除去不足は、除去を流し続けたというより提示自体が少なかった可能性が高いです。`,
+      );
+    } else if (scenes >= 4) {
+      advice.push(`${removalHead}除去を取る機会を複数逃しています。次回は自色除去の優先度を上げてください。`);
+    } else {
+      advice.push(removalHead);
+    }
+    for (const f of flags) {
+      const passedInfo = PRE.cards[f.passed];
+      const isRemoval = passedInfo?.roles.some((r) => REMOVAL_ROLES.has(r)) ?? false;
+      if (isRemoval) {
+        advice.push(
+          `${f.label}: 除去（${jaName(f.passed)} ${fmt1(f.passedGih * 100)}）を流して${jaName(f.taken)}（${fmt1(f.takenGih * 100)}）を取っています（差${fmt1(f.diff * 100)}pp）。`,
+        );
+      } else {
+        advice.push(
+          `${f.label}: 流した最上位（${jaName(f.passed)} ${fmt1(f.passedGih * 100)}）より${fmt1(f.diff * 100)}pp低い${jaName(f.taken)}（${fmt1(f.takenGih * 100)}）を取っています。`,
+        );
+      }
+    }
+    if (!flags.length) {
+      advice.push("旗立ったピックはありません（流した除去+3pp／流した最上位+5ppの基準）。");
+    }
+  }
+
+  return {
+    total,
+    packTop,
+    inColorTop,
+    inColorTotal,
+    flags,
+    passedOwnRemoval,
+    passedOwnRemovalScenes: scenes,
+    advice,
+  };
+}
+
+function fmtDiff(val: number, median: number | undefined): string {
+  if (median === undefined) return String(val);
+  const d = val - median;
+  return `${val}（トロフィー中央値 ${median}、差 ${d >= 0 ? "+" : ""}${d.toFixed(1)}）`;
+}
+
+export function buildPacket(a: Analysis): string {
+  const tmpl = a.template;
+  const L: string[] = [];
+  L.push(`# 判定パケット ${a.pair} ${a.record}`.trim());
+  L.push(
+    `データ: ${PRE.dataset} カタログ${PRE.catalog} / ${a.pair}勝率${fmt1((a.archetypeWr ?? 0) * 100)}% / トロフィー${tmpl?.n ?? "?"}デッキ比較`,
+  );
+  const landStr = Object.entries(a.landNames)
+    .map(([k, v]) => `'${k}': ${v}`)
+    .join(", ");
+  L.push(
+    `呪文${a.spells} 土地${a.lands}{${landStr}} カーブ` +
+      a.curve.map(([k, v]) => `${k}:${v}`).join(","),
+  );
+  L.push(`クリーチャー ${fmtDiff(a.creatures, tmpl?.creatures)}`);
+  L.push(`除去(条件付き・バイト含む) ${fmtDiff(a.removal, tmpl?.removal)}`);
+  L.push(`トリック ${fmtDiff(a.tricks, tmpl?.tricks)}`);
+  L.push(`自クリーチャー依存呪文 ${fmtDiff(a.dependent, tmpl?.dependent)}`);
+  L.push(`2マナ生物 ${fmtDiff(a.twoDrop, tmpl?.two_drop_creatures)}`);
+  L.push(
+    `序盤生物(3マナ以下) ${fmtDiff(a.earlyCreatures, tmpl?.early_creatures)} / 回避能力 ${fmtDiff(a.evasion, tmpl?.evasion)} / パワー3以上の序盤生物 ${fmtDiff(a.earlyPowerGe3, tmpl?.early_power_ge3)}`,
+  );
+  L.push(`初手に2マナ生物がある確率 ${fmt1(a.pOpen * 100)}%`);
+  L.push(
+    `平均GIH ${fmt1(a.avgGih * 100)}%（環境${fmt1(PRE.format_mean_gih * 100)}% / トロフィー中央値 ${fmt1((tmpl?.avg_gih ?? 0) * 100)}%）`,
+  );
+  L.push("シナジー: " + a.synergy.map(([k, v]) => `${k} ${v}`).join("、"));
+  L.push(
+    `サインポスト: [${a.signposts.map((s) => `'${s}'`).join(", ")}]（保有: [${a.haveSignposts.map((s) => `'${s}'`).join(", ")}]）`,
+  );
+  L.push("フラグ: " + (a.flags.length ? a.flags.join(" / ") : "なし"));
+  L.push(`## カード（GIH昇順） 日本語名(英語名)|cost|GIH|${a.pair}GIH|採用率|IIH|tags`);
+  for (const row of a.rows) {
+    const tags = [...row.info.roles, ...row.info.synergy].join("+");
+    const ag = row.archGih !== null ? fmt1(row.archGih * 100) : "-";
+    const iih = `${row.info.iih >= 0 ? "+" : ""}${fmt1(row.info.iih)}`;
+    L.push(
+      `${row.count}x ${dispName(row.name)}|${row.info.cost}|${fmt1(row.info.gih * 100)}|${ag}|${fmt0(row.inclusion * 100)}%|${iih}|${tags}`,
+    );
+  }
+  if (a.staples.length) {
+    L.push("## トロフィー定番・未保有（採用率40%以上）");
+    for (const s of a.staples) {
+      L.push(`${dispName(s.name)}|${s.info.cost}|採用率${fmt0(s.rate * 100)}%|${s.info.roles.join("+")}`);
+    }
+  }
+  const sideLines = a.sideCandidates.map(
+    (row) =>
+      `${row.count}x ${dispName(row.name)}|${row.info.cost}|${fmt1(row.info.gih * 100)}|${row.info.roles.join("+")}`,
+  );
+  const splashLines = a.splashCandidates.map(
+    (row) =>
+      `${row.count}x ${dispName(row.name)}|${row.info.cost}|${fmt1(row.info.gih * 100)}|${row.info.roles.join("+")}`,
+  );
+  // ピックセクション: 集計2行＋旗最大8行（機械判定の一次選別）。
+  const pickLines: string[] = [];
+  if (a.pick && a.pick.total > 0) {
+    const pk = a.pick;
+    pickLines.push("## ピック考慮（機械判定・一次選別）");
+    pickLines.push(
+      `パック内GIH1位 ${pk.packTop}/${pk.total}、自色（${a.pair}）内1位 ${pk.inColorTop}/${pk.inColorTotal}`,
+    );
+    pickLines.push(
+      `自色除去（環境平均GIH${fmt1(FORMAT_MEAN_GIH * 100)}%以上）を流した場面 ${pk.passedOwnRemovalScenes}件` +
+        (pk.passedOwnRemoval.length
+          ? `: ${pk.passedOwnRemoval.map((x) => `${x.label} ${jaName(x.name)}${fmt1(x.gih * 100)}`).join("、")}`
+          : ""),
+    );
+    for (const f of pk.flags) pickLines.push(f.line);
+    if (!pk.flags.length) pickLines.push("旗立てなし");
+  }
+  const premiumLines = a.premiumRemoval.map(
+    ({ color, items }) =>
+      `${color}: ` + items.map((x) => `${jaName(x.name)} ${fmt1(x.gih * 100)}`).join(", "),
+  );
+
+  // 全体3,500文字以内。超過時は環境除去→サイドボード候補の順に末尾から削る。
+  // カード行とピック旗は削らない。
+  const side = [...sideLines];
+  const premium = [...premiumLines];
+  let sideTrimmed = false;
+  let premiumTrimmed = false;
+  const assemble = () =>
+    [
+      ...L,
+      ...(side.length || !sideTrimmed ? ["## サイドボード候補（同色、GIH降順 上位6）", ...side] : []),
+      "## スプラッシュ候補（他色の除去のみ）",
+      ...splashLines,
+      ...(a.deckSection.length ? ["## デッキ使用", ...a.deckSection] : []),
+      ...pickLines,
+      ...(premium.length || !premiumTrimmed ? ["## 環境の除去（自色の上位）", ...premium] : []),
+    ].join("\n");
+  let packet = assemble();
+  while (packet.length > 3500 && premium.length) {
+    premium.pop();
+    premiumTrimmed = true;
+    packet = assemble();
+  }
+  while (packet.length > 3500 && side.length) {
+    side.pop();
+    sideTrimmed = true;
+    packet = assemble();
+  }
+  return packet;
+}

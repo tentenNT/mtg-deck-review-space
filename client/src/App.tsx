@@ -1,0 +1,1022 @@
+import { useMemo, useState } from "react";
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { SafeAreaTopScrim } from "@hatch/space-sdk/client";
+import { actionFields } from "@hatch/space-sdk/fields" with { type: "macro" };
+import type { Actions } from "../../server/src/actions";
+import { api, type ApiResponse } from "./api";
+import {
+analyze,
+buildPacket,
+dispName,
+fmt0,
+fmt1,
+jaName,
+BASIC_JA,
+CATALOG,
+DATASET,
+FORMAT_MEAN_GIH,
+type Analysis,
+type CardRow,
+} from "./analysis";
+
+const FIELDS = actionFields<typeof Actions>();
+
+type Review = ApiResponse<typeof api, "listReviews">["reviews"][number];
+type Tab = "create" | "history" | "help";
+
+const COLOR_JA: Record<string, string> = { W: "白", U: "青", B: "黒", R: "赤", G: "緑" };
+
+function todayJst(): string {
+  return new Intl.DateTimeFormat("en-CA", { timeZone: "Asia/Tokyo" }).format(new Date());
+}
+
+export function App() {
+  // 初回オープンで履歴第1号（2026-12-20サンプル）を投入させる
+  useReviews();
+  const [tab, setTab] = useState<Tab>("create");
+  const [detailId, setDetailId] = useState<number | null>(null);
+
+  return (
+    <div className="min-h-screen bg-[var(--bg)] text-[var(--text)]">
+      <SafeAreaTopScrim backgroundColor="var(--bg)" />
+      <main className="mx-auto w-full max-w-3xl px-4 pb-44">
+        {tab === "create" && <CreateTab onSaved={() => setTab("history")} />}
+        {tab === "history" &&
+          (detailId === null ? (
+            <HistoryTab onOpen={setDetailId} />
+          ) : (
+            <DetailTab id={detailId} onBack={() => setDetailId(null)} />
+          ))}
+        {tab === "help" && <HelpTab />}
+      </main>
+      <nav
+        aria-label="タブ"
+        className="fixed inset-x-0 bottom-0 border-t border-[var(--border)] bg-[var(--surface)] pb-safe"
+      >
+        <div className="mx-auto grid max-w-3xl grid-cols-3">
+          {(
+            [
+              ["create", "レビュー作成"],
+              ["history", "履歴"],
+              ["help", "使い方"],
+            ] as [Tab, string][]
+          ).map(([key, label]) => (
+            <button
+              key={key}
+              type="button"
+              aria-pressed={tab === key}
+              onClick={() => {
+                setTab(key);
+                if (key !== "history") setDetailId(null);
+              }}
+              className={`min-h-12 py-3 text-sm font-medium ${
+                tab === key ? "text-[var(--accent)]" : "text-[var(--dim)]"
+              }`}
+            >
+              {label}
+            </button>
+          ))}
+        </div>
+      </nav>
+    </div>
+  );
+}
+
+type FetchedDraft = ApiResponse<typeof api, "fetchDraft">;
+
+function deckSectionLines(f: FetchedDraft | null, selected: number): string[] {
+  if (!f || !f.ok) return [];
+  const lines: string[] = [];
+  if (f.decks.length > 1) {
+    const how =
+      selected === f.mainDeckIndex
+        ? f.mainDeckSpecified
+          ? "URLで指定されたデッキ"
+          : "最後に使用したデッキ"
+        : "切り替えで選択したデッキ";
+    lines.push(`主対象: デッキ${selected}（${how}）`);
+    lines.push(...f.summaryLines, ...f.diffLines);
+  }
+  if (f.provisional) lines.push("戦績は暫定（イベント進行中）");
+  return lines;
+}
+
+function CreateTab({ onSaved }: { onSaved: () => void }) {
+  const queryClient = useQueryClient();
+  const [deckText, setDeckText] = useState("");
+  const [record, setRecord] = useState("");
+  const [picklogText, setPicklogText] = useState("");
+  const [draftUrl, setDraftUrl] = useState("");
+  const [fetchNotice, setFetchNotice] = useState("");
+  const [fetchError, setFetchError] = useState("");
+  const [fetched, setFetched] = useState<FetchedDraft | null>(null);
+  const [selectedDeck, setSelectedDeck] = useState(-1);
+  const [result, setResult] = useState<Analysis | null>(null);
+  const [notice, setNotice] = useState("");
+
+  const save = useMutation({
+    mutationFn: () => {
+      const a = analyze(deckText, record.trim(), picklogText, deckSectionLines(fetched, selectedDeck));
+      return api.saveReview({
+        deckText,
+        record,
+        picklogText,
+        pickFlags: a.picklogFlags.join("\n"),
+        deckIndex: fetched?.ok ? selectedDeck : -1,
+        deckSummary: fetched?.ok ? fetched.summaryLines.join("\n") : "",
+        diffSummary: fetched?.ok ? fetched.diffLines.join("\n") : "",
+        reviewDate: todayJst(),
+      });
+    },
+    onSuccess: () => {
+      void queryClient.invalidateQueries({ queryKey: ["reviews"] });
+      setNotice("履歴に保存しました。");
+      onSaved();
+    },
+    onError: (e) => setNotice(`保存できませんでした: ${e instanceof Error ? e.message : String(e)}`),
+  });
+
+  const fetchDraft = useMutation({
+    mutationFn: () => api.fetchDraft({ url: draftUrl.trim() }),
+    onSuccess: (r) => {
+      if (!r.ok) {
+        setFetchError(r.error);
+        setFetchNotice("");
+        return;
+      }
+      setFetchError("");
+      setFetched(r);
+      setSelectedDeck(r.mainDeckIndex);
+      const main = r.decks.find((d) => d.index === r.mainDeckIndex) ?? r.decks[0];
+      const text = main?.deckText ?? "";
+      setDeckText(text);
+      setRecord(r.record);
+      setPicklogText(r.picklogText);
+      setResult(analyze(text, r.record, r.picklogText, deckSectionLines(r, r.mainDeckIndex)));
+      setFetchNotice(
+        (r.cached
+          ? "キャッシュから読み込みました（17Landsへ再取得していません）。"
+          : "17Landsから取得しました（次回からはキャッシュを使います）。") +
+          ` ${r.format} ${r.colors} ${r.record}、デッキ${r.decks.length}件、${r.pickCount}ピック。主対象はデッキ${r.mainDeckIndex}です。`,
+      );
+    },
+    onError: (e) => {
+      setFetchNotice("");
+      setFetchError(
+        `取得できませんでした: ${e instanceof Error ? e.message : String(e)}。時間を置いて再試行してください。`,
+      );
+    },
+  });
+
+  const switchDeck = (index: number) => {
+    if (!fetched?.ok) return;
+    const deck = fetched.decks.find((d) => d.index === index);
+    if (!deck) return;
+    setSelectedDeck(index);
+    setDeckText(deck.deckText);
+    setResult(
+      analyze(deck.deckText, record.trim(), picklogText, deckSectionLines(fetched, index)),
+    );
+  };
+
+  return (
+    <section className="pt-4">
+      <h1 className="text-xl font-bold">デッキを分析する</h1>
+      <p className="mt-1 text-sm text-[var(--dim)]">
+        17LandsのURLを貼ると、サーバー側で取得して分析します。
+      </p>
+
+      <label htmlFor="draft-url-input" className="mt-5 block text-sm font-medium">
+        17Lands URL（デッキ／イベント結果／ドラフト）
+      </label>
+      <p className="mt-1 text-xs text-[var(--dim)]">
+        例：/deck/&lt;draft_id&gt;/2 や /details/&lt;draft_id&gt; 。取得は自分のドラフトのみ1セット、再入力はキャッシュ利用。番号指定がなければ最後に使用したデッキが主対象です。
+      </p>
+      <div className="mt-1 flex gap-2">
+        <input
+          {...FIELDS.fetchDraft.url}
+          id="draft-url-input"
+          value={draftUrl}
+          onChange={(e) => setDraftUrl(e.target.value)}
+          placeholder="https://www.17lands.com/deck/…/2"
+          inputMode="url"
+          className="min-w-0 flex-1 rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] p-3 text-base"
+        />
+        <button
+          type="button"
+          disabled={fetchDraft.isPending || !draftUrl.trim()}
+          onClick={() => fetchDraft.mutate()}
+          className="min-h-12 shrink-0 rounded-[var(--radius)] bg-[var(--accent)] px-4 py-3 text-base font-bold text-[var(--on-accent)] disabled:opacity-50"
+        >
+          {fetchDraft.isPending ? "取得中…" : "取得して分析"}
+        </button>
+      </div>
+      {fetchNotice && (
+        <p role="status" className="mt-2 text-sm text-[var(--dim)]">
+          {fetchNotice}
+        </p>
+      )}
+      {fetchError && (
+        <p role="alert" className="mt-2 rounded-[var(--radius)] border border-[var(--danger)] px-3 py-2 text-sm text-[var(--danger)]">
+          {fetchError}
+        </p>
+      )}
+
+      {fetched?.ok && (
+        <div className="mt-4 rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] p-3">
+          <p className="text-sm">
+            <span className="font-bold">
+              {fetched.format} {fetched.colors} {fetched.record}
+            </span>
+            {fetched.cached && <span className="ml-2 text-xs text-[var(--dim)]">キャッシュ利用</span>}
+          </p>
+          {fetched.provisional && (
+            <p role="alert" className="mt-1 text-sm font-medium text-[var(--danger)]">
+              イベント進行中のため、戦績は暫定です。
+            </p>
+          )}
+          {fetched.decks.length > 1 ? (
+            <>
+              <h2 className="mt-3 text-sm font-bold">デッキ使用サマリー</h2>
+              <ul className="mt-1 space-y-1 text-sm">
+                {fetched.summaryLines.map((line) => (
+                  <li key={line}>{line}</li>
+                ))}
+              </ul>
+              <h2 className="mt-3 text-sm font-bold">差分サマリー</h2>
+              <ul className="mt-1 space-y-1 text-sm">
+                {fetched.diffLines.map((line) => (
+                  <li
+                    key={line}
+                    className={line.startsWith("大幅な組み直し") ? "font-medium text-[var(--danger)]" : ""}
+                  >
+                    {line}
+                  </li>
+                ))}
+              </ul>
+              <p className="mt-3 text-sm font-medium">主対象デッキの切り替え（再取得しません）</p>
+              <div className="mt-1 flex flex-wrap gap-2">
+                {fetched.decks.map((d) => {
+                  const u = fetched.usage.find((x) => x.index === d.index);
+                  return (
+                    <button
+                      key={d.index}
+                      type="button"
+                      aria-pressed={selectedDeck === d.index}
+                      onClick={() => switchDeck(d.index)}
+                      className={`min-h-11 rounded-[var(--radius)] border px-3 py-2 text-sm font-bold ${
+                        selectedDeck === d.index
+                          ? "border-[var(--accent)] bg-[var(--accent)] text-[var(--on-accent)]"
+                          : "border-[var(--border)] text-[var(--dim)]"
+                      }`}
+                    >
+                      デッキ{d.index}
+                      {u ? `（${u.wins}勝${u.losses}敗）` : ""}
+                    </button>
+                  );
+                })}
+              </div>
+            </>
+          ) : (
+            <p className="mt-1 text-sm text-[var(--dim)]">使用デッキは1件です。</p>
+          )}
+        </div>
+      )}
+
+      {notice && (
+        <p role="status" className="mt-2 text-sm text-[var(--dim)]">
+          {notice}
+        </p>
+      )}
+
+      {result && (
+        <div className="mt-6">
+          <AnalysisView analysis={result} />
+          <div className="mt-6 grid gap-3">
+            <CopyPacketButton analysis={result} />
+            <button
+              type="button"
+              disabled={save.isPending}
+              onClick={() => save.mutate()}
+              className="min-h-12 rounded-[var(--radius)] border border-[var(--accent)] px-4 py-3 text-base font-bold text-[var(--accent)] disabled:opacity-50"
+            >
+              {save.isPending ? "保存中…" : "履歴に保存"}
+            </button>
+          </div>
+        </div>
+      )}
+    </section>
+  );
+}
+
+function CopyPacketButton({ analysis }: { analysis: Analysis }) {
+  const [state, setState] = useState("");
+  const packet = useMemo(() => buildPacket(analysis), [analysis]);
+  const copy = async () => {
+    try {
+      await navigator.clipboard.writeText(packet);
+      setState(`コピーしました（${packet.length}文字）。チャットにてんこへ貼って判定文を依頼してください。`);
+    } catch {
+      setState("コピーできませんでした。下のパケット欄から手で選択してコピーしてください。");
+    }
+  };
+  return (
+    <div>
+      <button
+        type="button"
+        onClick={() => void copy()}
+        className="min-h-12 w-full rounded-[var(--radius)] bg-[var(--accent)] px-4 py-3 text-base font-bold text-[var(--on-accent)]"
+      >
+        判定パケットをコピー（{packet.length}文字）
+      </button>
+      {state && (
+        <p role="status" className="mt-2 text-sm text-[var(--dim)]">
+          {state}
+        </p>
+      )}
+      <details className="mt-3">
+        <summary className="min-h-9 cursor-pointer py-2 text-sm font-medium text-[var(--dim)]">
+          判定パケットの中身を見る
+        </summary>
+        <textarea
+          aria-label="判定パケット"
+          readOnly
+          value={packet}
+          rows={16}
+          className="mt-1 w-full rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] p-3 font-mono text-xs"
+        />
+      </details>
+    </div>
+  );
+}
+
+function MetricRow({
+  label,
+  value,
+  median,
+  suffix = "",
+}: {
+  label: string;
+  value: number;
+  median: number | undefined;
+  suffix?: string;
+}) {
+  const diff = median === undefined ? null : value - median;
+  return (
+    <tr className="border-b border-[var(--border)] last:border-0">
+      <th scope="row" className="py-2 pr-2 text-left font-normal">
+        {label}
+      </th>
+      <td className="py-2 pr-2 text-right font-mono font-bold">
+        {value}
+        {suffix}
+      </td>
+      <td className="py-2 pr-2 text-right font-mono text-[var(--dim)]">
+        {median === undefined ? "—" : `${median}${suffix}`}
+      </td>
+      <td
+        className={`py-2 text-right font-mono font-bold ${
+          diff === null || diff === 0
+            ? "text-[var(--dim)]"
+            : diff > 0
+              ? "text-[var(--good)]"
+              : "text-[var(--danger)]"
+        }`}
+      >
+        {diff === null ? "—" : `${diff > 0 ? "+" : ""}${diff.toFixed(suffix ? 1 : 0)}`}
+      </td>
+    </tr>
+  );
+}
+
+function CardList({ rows, pair, showInclusion }: { rows: CardRow[]; pair: string; showInclusion?: boolean }) {
+  if (!rows.length) return <p className="text-sm text-[var(--dim)]">なし</p>;
+  return (
+    <ul className="divide-y divide-[var(--border)]">
+      {rows.map((row, i) => (
+        <li key={`${row.name}-${i}`} className="py-2">
+          <div className="flex flex-wrap items-baseline gap-x-2">
+            <span className="font-mono text-sm text-[var(--dim)]">{row.count}x</span>
+            <span className="font-medium">{jaName(row.name)}</span>
+            <span className="text-xs text-[var(--dim)]">({row.name})</span>
+            <span className="font-mono text-xs text-[var(--dim)]">{row.info.cost}</span>
+          </div>
+          <div className="mt-0.5 flex flex-wrap gap-x-3 font-mono text-xs text-[var(--dim)]">
+            <span>GIH {fmt1(row.info.gih * 100)}%</span>
+            <span>
+              {pair}GIH {row.archGih !== null ? `${fmt1(row.archGih * 100)}%` : "—"}
+            </span>
+            {showInclusion && <span>採用率 {fmt0(row.inclusion * 100)}%</span>}
+            <span>
+              IIH {row.info.iih >= 0 ? "+" : ""}
+              {fmt1(row.info.iih)}
+            </span>
+            {[...row.info.roles, ...row.info.synergy].length > 0 && (
+              <span>{[...row.info.roles, ...row.info.synergy].join("+")}</span>
+            )}
+          </div>
+        </li>
+      ))}
+    </ul>
+  );
+}
+
+function SectionTitle({ children }: { children: string }) {
+  return <h2 className="mt-7 text-base font-bold">{children}</h2>;
+}
+
+
+function PickSection({ analysis: a }: { analysis: Analysis }) {
+  const pk = a.pick;
+  return (
+    <>
+      <SectionTitle>ピック考慮アドバイス（機械判定）</SectionTitle>
+      {!pk ? (
+        <p className="mt-2 text-sm text-[var(--dim)]">
+          ピックログがありません。「レビュー作成」で17LandsのURLから取得すると、ピックを考慮した集計と旗立てが出ます。
+        </p>
+      ) : pk.total === 0 ? (
+        <p role="alert" className="mt-2 text-sm text-[var(--danger)]">
+          {pk.advice[0]}
+        </p>
+      ) : (
+        <div className="mt-2">
+          <p className="text-sm">
+            パック内GIH1位{" "}
+            <span className="font-mono font-bold">
+              {pk.packTop}/{pk.total}回
+            </span>
+            ・自色（{a.pair || "色不明"}）内1位{" "}
+            <span className="font-mono font-bold">
+              {pk.inColorTop}/{pk.inColorTotal}回
+            </span>
+            ・旗<span className="font-mono font-bold">{pk.flags.length}件</span>
+          </p>
+          <ul className="mt-2 list-disc space-y-1 pl-5 text-sm leading-relaxed">
+            {pk.advice.map((line) => (
+              <li key={line}>{line}</li>
+            ))}
+          </ul>
+
+          {pk.flags.length > 0 && (
+            <table className="mt-3 w-full text-sm" aria-label="旗立ったピック表">
+              <thead>
+                <tr className="border-b border-[var(--border)] text-xs text-[var(--dim)]">
+                  <th scope="col" className="py-1 pr-2 text-left font-normal whitespace-nowrap">ピック</th>
+                  <th scope="col" className="py-1 pr-2 text-left font-normal">取ったカード→流したカード</th>
+                  <th scope="col" className="py-1 pr-2 text-right font-normal whitespace-nowrap">取GIH</th>
+                  <th scope="col" className="py-1 pr-2 text-right font-normal whitespace-nowrap">流GIH</th>
+                  <th scope="col" className="py-1 text-right font-normal">差</th>
+                </tr>
+              </thead>
+              <tbody>
+                {pk.flags.map((f) => (
+                  <tr key={f.label} className="border-b border-[var(--border)] last:border-0">
+                    <td className="py-2 pr-2 align-top font-mono whitespace-nowrap">{f.label}</td>
+                    <td className="py-2 pr-2 align-top">
+                      <span className="font-medium">{jaName(f.taken)}</span>
+                      <span className="text-xs text-[var(--dim)]">({f.taken})</span>
+                      <span aria-hidden="true"> → </span>
+                      <span className="font-medium">{jaName(f.passed)}</span>
+                      <span className="text-xs text-[var(--dim)]">({f.passed})</span>
+                    </td>
+                    <td className="py-2 pr-2 text-right align-top font-mono">{fmt1(f.takenGih * 100)}</td>
+                    <td className="py-2 pr-2 text-right align-top font-mono">{fmt1(f.passedGih * 100)}</td>
+                    <td className="py-2 text-right align-top font-mono font-bold text-[var(--danger)]">
+                      +{fmt1(f.diff * 100)}
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          )}
+
+          <h3 className="mt-4 text-sm font-bold">
+            流した自色除去（環境平均GIH{fmt1(FORMAT_MEAN_GIH * 100)}%以上）
+          </h3>
+          {pk.passedOwnRemoval.length ? (
+            <ul className="mt-1 space-y-1 text-sm">
+              {pk.passedOwnRemoval.map((x) => (
+                <li key={`${x.label}-${x.name}`}>
+                  <span className="font-mono text-[var(--dim)]">{x.label}</span>{" "}
+                  <span className="font-medium">{jaName(x.name)}</span>
+                  <span className="text-xs text-[var(--dim)]">({x.name})</span>{" "}
+                  <span className="font-mono">GIH{fmt1(x.gih * 100)}</span>
+                  <span className="text-[var(--dim)]"> ← 取 {jaName(x.taken)}</span>
+                </li>
+              ))}
+            </ul>
+          ) : (
+            <p className="mt-1 text-sm text-[var(--dim)]">なし</p>
+          )}
+          <p className="mt-3 text-xs leading-relaxed text-[var(--dim)]">
+            これはGIHと役割タグによる機械判定の一次選別です。色の流れやシナジーを含めた最終判断は、てんこの判定文・ピックレビュー文に委ねてください。
+          </p>
+        </div>
+      )}
+    </>
+  );
+}
+
+export function AnalysisView({ analysis: a }: { analysis: Analysis }) {
+  const t = a.template;
+  const maxCurve = Math.max(1, ...a.curve.map(([, v]) => v));
+  const landLabel = Object.entries(a.landNames)
+    .map(([k, v]) => `${BASIC_JA[k] ?? jaName(k)}${v}`)
+    .join("・");
+  return (
+    <div>
+      <div className="flex flex-wrap items-baseline gap-x-3">
+        <span className="text-2xl font-bold">
+          {a.pair || "色不明"}
+          {a.pair && (
+            <span className="ml-2 text-base font-medium text-[var(--dim)]">
+              {a.pair
+                .split("")
+                .map((c) => COLOR_JA[c] ?? c)
+                .join("")}
+            </span>
+          )}
+        </span>
+        {a.record && <span className="text-lg font-medium">{a.record}</span>}
+        <span className="text-sm text-[var(--dim)]">
+          呪文{a.spells}・土地{a.lands}
+          {landLabel && `（${landLabel}）`}
+        </span>
+      </div>
+      <p className="mt-1 text-xs text-[var(--dim)]">
+        {DATASET} カタログ{CATALOG}
+        {a.archetypeWr !== undefined && ` / ${a.pair}勝率${fmt1(a.archetypeWr * 100)}%`}
+        {t && ` / トロフィー${t.n}デッキ中央値と比較`}
+      </p>
+
+      {a.missing.length > 0 && (
+        <p
+          role="alert"
+          className="mt-4 rounded-[var(--radius)] border-2 border-[var(--danger)] px-3 py-2 text-sm font-bold text-[var(--danger)]"
+        >
+          照合不可のカードがあります: {a.missing.join("、")}
+          。指標と判定パケットから除外されています。カード名の表記を確認してください（三点リーダ「...」と「. . .」の表記ゆれは自動で正規化します）。
+        </p>
+      )}
+
+      {a.flags.length > 0 ? (
+        <ul aria-label="フラグ一覧" className="mt-4 space-y-2">
+          {a.flags.map((f) => (
+            <li
+              key={f}
+              className="rounded-[var(--radius)] border border-[var(--danger)] px-3 py-2 text-sm font-medium text-[var(--danger)]"
+            >
+              {f}
+            </li>
+          ))}
+        </ul>
+      ) : (
+        <p className="mt-4 text-sm font-medium text-[var(--good)]">フラグなし</p>
+      )}
+
+      <SectionTitle>指標（トロフィー中央値との差分）</SectionTitle>
+      <table className="mt-2 w-full text-sm" aria-label="指標表">
+        <thead>
+          <tr className="border-b border-[var(--border)] text-xs text-[var(--dim)]">
+            <th scope="col" className="py-1 pr-2 text-left font-normal">
+              指標
+            </th>
+            <th scope="col" className="py-1 pr-2 text-right font-normal">
+              自デッキ
+            </th>
+            <th scope="col" className="py-1 pr-2 text-right font-normal">
+              中央値
+            </th>
+            <th scope="col" className="py-1 text-right font-normal">
+              差
+            </th>
+          </tr>
+        </thead>
+        <tbody>
+          <MetricRow label="クリーチャー" value={a.creatures} median={t?.creatures} />
+          <MetricRow label="除去（条件付き・バイト含む）" value={a.removal} median={t?.removal} />
+          <MetricRow label="トリック" value={a.tricks} median={t?.tricks} />
+          <MetricRow label="自クリーチャー依存呪文" value={a.dependent} median={t?.dependent} />
+          <MetricRow label="2マナ生物" value={a.twoDrop} median={t?.two_drop_creatures} />
+          <MetricRow label="序盤生物（3マナ以下）" value={a.earlyCreatures} median={t?.early_creatures} />
+          <MetricRow label="回避能力" value={a.evasion} median={t?.evasion} />
+          <MetricRow label="パワー3以上の序盤生物" value={a.earlyPowerGe3} median={t?.early_power_ge3} />
+          <MetricRow
+            label="平均GIH"
+            value={Math.round(a.avgGih * 1000) / 10}
+            median={t ? Math.round(t.avg_gih * 1000) / 10 : undefined}
+            suffix="%"
+          />
+        </tbody>
+      </table>
+      <p className="mt-2 text-sm">
+        初手に2マナ生物がある確率{" "}
+        <span className="font-mono text-base font-bold">{fmt1(a.pOpen * 100)}%</span>
+        <span className="ml-2 text-xs text-[var(--dim)]">
+          環境平均GIH {fmt1(FORMAT_MEAN_GIH * 100)}%
+        </span>
+      </p>
+      {a.synergy.length > 0 && (
+        <p className="mt-1 text-sm text-[var(--dim)]">
+          シナジー: {a.synergy.map(([k, v]) => `${k} ${v}`).join("、")}
+        </p>
+      )}
+      {a.signposts.length > 0 && (
+        <p className="mt-1 text-sm text-[var(--dim)]">
+          サインポスト: {a.signposts.join("、")}（保有: {a.haveSignposts.join("、") || "なし"}）
+        </p>
+      )}
+
+      <PickSection analysis={a} />
+
+      <SectionTitle>マナカーブ</SectionTitle>
+      <div className="mt-2 space-y-1" aria-label="カーブ図">
+        {a.curve.map(([cmc, n]) => (
+          <div key={cmc} className="flex items-center gap-2 text-sm">
+            <span className="w-10 shrink-0 font-mono text-[var(--dim)]">{cmc}マナ</span>
+            <div
+              className="h-4 rounded-sm bg-[var(--accent)]"
+              style={{ width: `${Math.max(4, (n / maxCurve) * 70)}%` }}
+            />
+            <span className="font-mono font-bold">{n}</span>
+          </div>
+        ))}
+      </div>
+
+      <SectionTitle>カード（GIH昇順）</SectionTitle>
+      <CardList rows={a.rows} pair={a.pair} showInclusion />
+
+      <SectionTitle>トロフィー定番・未保有（採用率40%以上）</SectionTitle>
+      {a.staples.length ? (
+        <ul className="divide-y divide-[var(--border)]">
+          {a.staples.map((s) => (
+            <li key={s.name} className="flex flex-wrap items-baseline gap-x-2 py-2 text-sm">
+              <span className="font-medium">{dispName(s.name)}</span>
+              <span className="font-mono text-xs text-[var(--dim)]">{s.info.cost}</span>
+              <span className="font-mono text-xs">採用率{fmt0(s.rate * 100)}%</span>
+              {s.info.roles.length > 0 && (
+                <span className="font-mono text-xs text-[var(--dim)]">{s.info.roles.join("+")}</span>
+              )}
+            </li>
+          ))}
+        </ul>
+      ) : (
+        <p className="text-sm text-[var(--dim)]">なし</p>
+      )}
+
+      <SectionTitle>サイドボード候補（同色、GIH降順 上位6）</SectionTitle>
+      <CardList rows={a.sideCandidates} pair={a.pair} />
+
+      <SectionTitle>スプラッシュ除去候補</SectionTitle>
+      <CardList rows={a.splashCandidates} pair={a.pair} />
+
+      <SectionTitle>環境の除去（自色の上位）</SectionTitle>
+      <ul className="mt-2 space-y-1 text-sm">
+        {a.premiumRemoval.map(({ color, items }) => (
+          <li key={color}>
+            <span className="font-bold">{COLOR_JA[color] ?? color}:</span>{" "}
+            {items.map((x) => `${jaName(x.name)} ${fmt1(x.gih * 100)}`).join("、")}
+          </li>
+        ))}
+      </ul>
+    </div>
+  );
+}
+
+function useReviews() {
+  return useQuery({ queryKey: ["reviews"], queryFn: () => api.listReviews({}) });
+}
+
+function HistoryTab({ onOpen }: { onOpen: (id: number) => void }) {
+  const reviews = useReviews();
+  if (reviews.isPending) return <p className="pt-6 text-sm text-[var(--dim)]">読み込み中…</p>;
+  if (reviews.error)
+    return (
+      <p role="alert" className="pt-6 text-sm text-[var(--danger)]">
+        履歴を読み込めませんでした。
+      </p>
+    );
+  const list = reviews.data?.reviews ?? [];
+  return (
+    <section className="pt-4">
+      <h1 className="text-xl font-bold">レビュー履歴</h1>
+      {list.length === 0 && (
+        <p className="mt-4 text-sm text-[var(--dim)]">
+          まだ保存されたレビューがありません。「レビュー作成」から分析して保存してください。
+        </p>
+      )}
+      <ul className="mt-4 space-y-3">
+        {list.map((r) => (
+          <HistoryItem key={r.id} review={r} onOpen={() => onOpen(r.id)} />
+        ))}
+      </ul>
+    </section>
+  );
+}
+
+function HistoryItem({ review, onOpen }: { review: Review; onOpen: () => void }) {
+  const a = useMemo(
+    () => analyze(review.deckText, review.record, review.picklogText),
+    [review.deckText, review.record, review.picklogText],
+  );
+  return (
+    <li>
+      <button
+        type="button"
+        onClick={onOpen}
+        aria-label={`${review.reviewDate} ${a.pair} ${review.record} の詳細を開く`}
+        className="w-full rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] p-4 text-left"
+      >
+        <div className="flex flex-wrap items-baseline gap-x-3">
+          <span className="font-mono text-sm text-[var(--dim)]">{review.reviewDate}</span>
+          <span className="text-lg font-bold">{a.pair}</span>
+          {review.record && <span className="font-medium">{review.record}</span>}
+          <span className="font-mono text-sm">平均GIH {fmt1(a.avgGih * 100)}%</span>
+        </div>
+        <p className="mt-1 text-sm text-[var(--dim)]">
+          {a.flags.length
+            ? a.flags.map((f) => f.split(":")[0]).join(" / ")
+            : "フラグなし"}
+          {review.deckSummary ? `・主対象デッキ${review.deckIndex}` : ""}
+          {review.judgment ? "・判定文あり" : ""}
+          {review.picklogText ? "・ピックログあり" : ""}
+          {review.pickReview ? "・ピックレビュー文あり" : ""}
+        </p>
+      </button>
+    </li>
+  );
+}
+
+function DetailTab({ id, onBack }: { id: number; onBack: () => void }) {
+  const queryClient = useQueryClient();
+  const reviews = useReviews();
+  const review = reviews.data?.reviews.find((r) => r.id === id);
+  const [judgment, setJudgment] = useState<string | null>(null);
+  const [pickReview, setPickReview] = useState<string | null>(null);
+  const [notice, setNotice] = useState("");
+  const [confirmDelete, setConfirmDelete] = useState(false);
+
+  const saveJudgment = useMutation({
+    mutationFn: (text: string) => api.saveJudgment({ id, judgment: text }),
+    onSuccess: () => {
+      void queryClient.invalidateQueries({ queryKey: ["reviews"] });
+      setNotice("判定文を保存しました。");
+    },
+    onError: (e) =>
+      setNotice(`保存できませんでした: ${e instanceof Error ? e.message : String(e)}`),
+  });
+  const savePickReview = useMutation({
+    mutationFn: (text: string) => api.savePickReview({ id, pickReview: text }),
+    onSuccess: () => {
+      void queryClient.invalidateQueries({ queryKey: ["reviews"] });
+      setNotice("ピックレビュー文を保存しました。");
+    },
+    onError: (e) =>
+      setNotice(`保存できませんでした: ${e instanceof Error ? e.message : String(e)}`),
+  });
+  const deleteReview = useMutation({
+    mutationFn: () => api.deleteReview({ id }),
+    onSuccess: () => {
+      void queryClient.invalidateQueries({ queryKey: ["reviews"] });
+      onBack();
+    },
+    onError: (e) =>
+      setNotice(`削除できませんでした: ${e instanceof Error ? e.message : String(e)}`),
+  });
+
+  const analysis = useMemo(
+    () =>
+      review
+        ? analyze(review.deckText, review.record, review.picklogText, [
+            ...(review.deckSummary
+              ? [
+                  `主対象: デッキ${review.deckIndex}`,
+                  ...review.deckSummary.split("\n").filter(Boolean),
+                  ...review.diffSummary.split("\n").filter(Boolean),
+                ]
+              : []),
+          ])
+        : null,
+    [review],
+  );
+
+  if (reviews.isPending) return <p className="pt-6 text-sm text-[var(--dim)]">読み込み中…</p>;
+  if (!review || !analysis)
+    return (
+      <section className="pt-4">
+        <button type="button" onClick={onBack} className="min-h-11 py-2 text-sm font-medium text-[var(--accent)]">
+          ← 履歴に戻る
+        </button>
+        <p className="mt-2 text-sm text-[var(--dim)]">このレビューは見つかりませんでした。</p>
+      </section>
+    );
+
+  const judgmentValue = judgment ?? review.judgment;
+  const pickReviewValue = pickReview ?? review.pickReview;
+
+  return (
+    <section className="pt-4">
+      <button
+        type="button"
+        onClick={onBack}
+        className="min-h-11 py-2 text-sm font-medium text-[var(--accent)]"
+      >
+        ← 履歴に戻る
+      </button>
+      <p className="font-mono text-sm text-[var(--dim)]">{review.reviewDate}</p>
+      {review.deckSummary && (
+        <div className="mt-3 rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] p-3">
+          <h2 className="text-sm font-bold">デッキ使用サマリー（主対象: デッキ{review.deckIndex}）</h2>
+          <ul className="mt-1 space-y-1 text-sm">
+            {review.deckSummary.split("\n").filter(Boolean).map((line) => (
+              <li key={line}>{line}</li>
+            ))}
+          </ul>
+          {review.diffSummary && (
+            <>
+              <h2 className="mt-3 text-sm font-bold">差分サマリー</h2>
+              <ul className="mt-1 space-y-1 text-sm">
+                {review.diffSummary.split("\n").filter(Boolean).map((line) => (
+                  <li
+                    key={line}
+                    className={line.startsWith("大幅な組み直し") ? "font-medium text-[var(--danger)]" : ""}
+                  >
+                    {line}
+                  </li>
+                ))}
+              </ul>
+            </>
+          )}
+        </div>
+      )}
+      <div className="mt-2">
+        <AnalysisView analysis={analysis} />
+      </div>
+      <div className="mt-6">
+        <CopyPacketButton analysis={analysis} />
+      </div>
+
+      <SectionTitle>判定文</SectionTitle>
+      <p className="mt-1 text-sm text-[var(--dim)]">
+        てんこがチャットで書いた判定文を貼って保存できます。
+      </p>
+      <textarea
+        {...FIELDS.saveJudgment.judgment}
+        aria-label="判定文"
+        value={judgmentValue}
+        onChange={(e) => setJudgment(e.target.value)}
+        rows={10}
+        placeholder="判定文をここに貼ってください"
+        className="mt-2 w-full rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] p-3 text-sm leading-relaxed"
+      />
+      <button
+        type="button"
+        disabled={saveJudgment.isPending}
+        onClick={() => saveJudgment.mutate(judgmentValue)}
+        className="mt-3 min-h-12 w-full rounded-[var(--radius)] bg-[var(--accent)] px-4 py-3 text-base font-bold text-[var(--on-accent)] disabled:opacity-50"
+      >
+        {saveJudgment.isPending ? "保存中…" : "判定文を保存"}
+      </button>
+      <SectionTitle>ピックレビュー文</SectionTitle>
+      <p className="mt-1 text-sm text-[var(--dim)]">
+        てんこがチャットで書いたピックレビューを貼って保存できます。上のピック考慮アドバイスは機械判定の一次選別で、最終判断はこちらに残ります。
+      </p>
+      <textarea
+        {...FIELDS.savePickReview.pickReview}
+        aria-label="ピックレビュー文"
+        value={pickReviewValue}
+        onChange={(e) => setPickReview(e.target.value)}
+        rows={10}
+        placeholder="ピックレビュー文をここに貼ってください"
+        className="mt-2 w-full rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] p-3 text-sm leading-relaxed"
+      />
+      <button
+        type="button"
+        disabled={savePickReview.isPending}
+        onClick={() => savePickReview.mutate(pickReviewValue)}
+        className="mt-3 min-h-12 w-full rounded-[var(--radius)] bg-[var(--accent)] px-4 py-3 text-base font-bold text-[var(--on-accent)] disabled:opacity-50"
+      >
+        {savePickReview.isPending ? "保存中…" : "ピックレビュー文を保存"}
+      </button>
+      {notice && (
+        <p role="status" className="mt-2 text-sm text-[var(--dim)]">
+          {notice}
+        </p>
+      )}
+
+      {review.pickFlags && (
+        <details className="mt-6">
+          <summary className="min-h-9 cursor-pointer py-2 text-sm font-medium text-[var(--dim)]">
+            保存時のピック旗立て結果を見る
+          </summary>
+          <pre className="mt-1 overflow-x-auto rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] p-3 font-mono text-xs whitespace-pre-wrap">
+            {review.pickFlags}
+          </pre>
+        </details>
+      )}
+      {review.picklogText && (
+        <details className="mt-2">
+          <summary className="min-h-9 cursor-pointer py-2 text-sm font-medium text-[var(--dim)]">
+            元のピックログを見る
+          </summary>
+          <pre className="mt-1 overflow-x-auto rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] p-3 font-mono text-xs whitespace-pre-wrap">
+            {review.picklogText}
+          </pre>
+        </details>
+      )}
+
+      <details className="mt-6">
+        <summary className="min-h-9 cursor-pointer py-2 text-sm font-medium text-[var(--dim)]">
+          元のデッキリストを見る
+        </summary>
+        <pre className="mt-1 overflow-x-auto rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] p-3 font-mono text-xs">
+          {review.deckText}
+        </pre>
+      </details>
+
+      <div className="mt-8 border-t border-[var(--border)] pt-4">
+        {confirmDelete ? (
+          <div className="grid gap-3">
+            <p className="text-sm font-medium">このレビューを削除しますか？</p>
+            <button
+              type="button"
+              disabled={deleteReview.isPending}
+              onClick={() => deleteReview.mutate()}
+              className="min-h-12 rounded-[var(--radius)] bg-[var(--danger)] px-4 py-3 text-base font-bold text-white disabled:opacity-50"
+            >
+              削除する
+            </button>
+            <button
+              type="button"
+              onClick={() => setConfirmDelete(false)}
+              className="min-h-12 rounded-[var(--radius)] border border-[var(--border)] px-4 py-3 text-base font-medium"
+            >
+              やめる
+            </button>
+          </div>
+        ) : (
+          <button
+            type="button"
+            onClick={() => setConfirmDelete(true)}
+            className="min-h-11 py-2 text-sm font-medium text-[var(--danger)]"
+          >
+            このレビューを削除
+          </button>
+        )}
+      </div>
+    </section>
+  );
+}
+
+function HelpTab() {
+  return (
+    <section className="pt-4 text-sm leading-relaxed">
+      <h1 className="text-xl font-bold">使い方</h1>
+      <ol className="mt-4 list-decimal space-y-2 pl-5">
+        <li>
+          試合後、「レビュー作成」に17LandsのURL（デッキ／イベント結果／ドラフトのいずれか、またはdraft_id単体）を貼って「取得して分析」を押します。スペースのサーバー側でイベント結果・使用デッキ全件・ピックログを取得し、戦績と形式・色も自動で入ります。取得は貼った自分のドラフトのみ、ドラフトごとに1セットで、同じURLの再入力ではキャッシュを使い再取得しません（キャッシュ利用時はその旨を表示します）。
+        </li>
+        <li>
+          イベント中にデッキを組み直して複数デッキを使った場合、主対象は最後に使用したデッキ（最終試合の未サイドボード構成）です。デッキURLで番号を指定するとそのデッキを主対象にします。デッキごとの使用サマリー（試合数と勝敗）と、連続するデッキ間の差分サマリー（out／in）を別区画で表示し、主対象はボタンで切り替えられます（切り替えはキャッシュ済みデータからの再計算で、再取得しません）。入れ替え6枚以上または主色が変わる大幅な組み直しにはフラグが立ちます。単一デッキの場合はサマリーを省略します。イベント進行中は戦績が暫定であることを明記します。
+        </li>
+        <li>
+          取得に失敗した場合（403・429・その他のエラー）は自動リトライせず、ステータスと時刻を表示します。時間を置いて再試行してください。不正なURL・IDの場合は、対応するURL形式の例（/deck/&lt;draft_id&gt;/2、/details/&lt;draft_id&gt;、/draft/&lt;draft_id&gt;/1/1、またはdraft_id単体）が表示されます。
+        </li>
+        <li>分析結果には、トロフィーデッキ中央値との差分、フラグ、カーブ、カード表が出ます。照合不可のカード名は目立つ形で警告します（三点リーダ「...」と「. . .」の表記ゆれは自動で正規化します）。</li>
+        <li>「判定パケットをコピー」で小さなテキストをコピーし、チャットにてんこへ貼って判定文を依頼します。複数デッキの場合はパケットに「デッキ使用」節（使用サマリー・差分・大幅組み直しフラグ）が入ります（全体3,500文字以内）。</li>
+        <li>「履歴に保存」しておくと、後から詳細を開いて、てんこの判定文・ピックレビュー文を貼って残せます。主対象のdeck_index、使用サマリー、差分サマリーも一緒に保存されます。</li>
+        <li>
+          ピックログがあると、パック内・自色内GIH1位の回数、流した自色除去、旗立ったピック（流した除去が+3pp以上／流した最上位が+5pp以上、最大8件）と、規則ベースのアドバイス文が出ます。判定パケットにもピックセクションが入ります。
+        </li>
+        <li>
+          旗立てはGIHと役割タグによる機械判定の一次選別です。色の流れやシナジーを含めた最終判断は、てんこの判定文・ピックレビュー文に委ねてください。
+        </li>
+      </ol>
+
+      <SectionTitle>データの出所</SectionTitle>
+      <ul className="mt-2 list-disc space-y-1 pl-5">
+        <li>指標の比較データは17Lands Public Datasets（CC BY 4.0）から事前計算した埋め込みデータです。URL取得時のみ、貼ったドラフトのイベント結果・デッキ・ピックログを17Landsからサーバー側で取得し、draft_id単位でキャッシュします。アカウント系IDと試合内詳細は保存・表示・パケットに入れません。</li>
+        <li>
+          データセット {DATASET}、カタログ{CATALOG}、200,779試合。TRK 341カード分。
+        </li>
+        <li>比較相手は色ペアごとの7勝トロフィーデッキ中央値と、トロフィー採用率です。</li>
+        <li>日本語カード名はScryfallの日本語印刷名に対応付けたものです。</li>
+        <li>
+          カードの役割タグ（除去・トリック・ドロー・ランプ等）はScryfall
+          Taggerのoracleタグを主とし、条件付き除去やバイト、土地落下の誘発源などはオラクルテキストの判定で補っています。
+        </li>
+      </ul>
+
+      <SectionTitle>限界</SectionTitle>
+      <ul className="mt-2 list-disc space-y-1 pl-5">
+        <li>GIHは人間ドラフトのデータなので、クイックドラフトのボット環境とは少しずれます。</li>
+        <li>トロフィー採用率は「カードの強さ×入手しやすさ」の合成です。コモンは自然と高くなります。</li>
+        <li>トロフィーは勝者だけの標本です。「採用率が低い＝弱い」ではなく「勝ちデッキでは選ばれていない」と読んでください。</li>
+        <li>
+          役割タグはTagger併用でも分類の境界で判断が分かれます。除去の条件付き判定や「自クリーチャー依存」の数え方は、このツールの定義として読んでください。
+        </li>
+      </ul>
+    </section>
+  );
+}
