@@ -570,6 +570,9 @@ function PickSection({ analysis: a }: { analysis: Analysis }) {
           <h3 className="mt-4 text-sm font-bold">
             流した自色除去（環境平均GIH{fmt1(FORMAT_MEAN_GIH * 100)}%以上）
           </h3>
+          <p className="mt-1 text-sm text-[var(--dim)]">
+            提示 {pk.removalOfferScenes}場面（取った{pk.removalTakenScenes}・流した{pk.passedOwnRemovalScenes}）
+          </p>
           {pk.passedOwnRemoval.length ? (
             <ul className="mt-1 space-y-1 text-sm">
               {pk.passedOwnRemoval.map((x) => (

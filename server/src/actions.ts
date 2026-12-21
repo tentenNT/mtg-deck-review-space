@@ -744,19 +744,20 @@ judgment（判定文）は次の構成で書くこと:
 - 次回への持ち帰り: 次のドラフトで使える具体的なピック基準を3点まで
 
 pickReview（ピックレビュー）は次の構成で書くこと:
-- 結論: 除去不足などの主因が「提示の少なさ」か「流した判断」かを集計から切り分ける
+- 結論: 除去不足などの主因が「提示の少なさ」か「流した判断」かを、除去の提示場面数（取った場面・流した場面）を分母にして切り分ける。旗の件数だけで主因を断定しない
 - 本当の失点: 旗立てピックを中心に、GIH差の大きいものから
 - 次回基準: 数値で示せる基準（2マナ生物の枚数、除去の目安、トリックの扱い、スプラッシュの条件）
 
 どちらも日本語で、簡潔に書くこと。`;
 
-function packetHashOf(packet: string): string {
+export function packetHashOf(packet: string): string {
   let h = 0x811c9dc5;
   for (let i = 0; i < packet.length; i++) {
     h ^= packet.charCodeAt(i);
     h = Math.imul(h, 0x01000193);
   }
-  return (h >>> 0).toString(16).padStart(8, "0");
+  // 32bitハッシュ単独では衝突の余地があるため、長さも併せて材料の同一性を見る。
+  return `${(h >>> 0).toString(16).padStart(8, "0")}-${packet.length}`;
 }
 
 interface JudgeArgs {
@@ -801,7 +802,19 @@ async function ensureReviewForJudgment(
     .onConflictDoUpdate({
       target: [schema.reviews.draftId, schema.reviews.deckIndex],
       targetWhere: sql`${schema.reviews.draftId} <> ''`,
-      set: { judgment, pickReview },
+      // 判定文だけでなく、戦績やデッキ本文など材料側も新しい内容へ揃える。
+      // 進行中イベントの判定を終了後に作り直した場合、古い戦績が履歴に残らないため。
+      set: {
+        deckText: args.deckText,
+        record: args.record,
+        picklogText: args.picklogText,
+        pickFlags: args.pickFlags,
+        deckSummary: args.deckSummary,
+        diffSummary: args.diffSummary,
+        judgment,
+        pickReview,
+        reviewDate: args.reviewDate,
+      },
     })
     .returning();
   if (!row) throw new Error("履歴の保存に失敗しました");
@@ -812,7 +825,9 @@ async function ensureReviewForJudgment(
 // 呼ばれても、主張を取れた1つだけが推論を実行する。主張が古くなった
 // （生成側が落ちた等）場合は引き継ぐ。待つ側は生成完了まで待って保存済みを返す。
 const CLAIM_TTL_MS = 5 * 60 * 1000;
-const WAIT_DEADLINE_MS = 150 * 1000;
+// 推論のタイムアウト（180秒）より長く待つ。短いと、生成側が正常に終わる直前に
+// 待つ側だけが先に諦めてしまう。
+const WAIT_DEADLINE_MS = 200 * 1000;
 
 type JudgmentRow = typeof schema.judgments.$inferSelect;
 
@@ -831,13 +846,14 @@ async function readJudgment(
   return rows[0];
 }
 
-// 主張を取る。取れたら { claimTime, hadJudgment } を返し、取れなければ null。
+// 主張を取る。取れたら { claimTime, hadJudgment, priorCreatedAt } を返し、取れなければ null。
 // hadJudgment は、主張前に生成済みの判定があったか（失敗時の復旧方法が変わる）。
+// priorCreatedAt は主張前の行の時刻で、失敗時に「判定の完了時刻」へ戻すために使う。
 async function tryClaimJudgment(
   ctx: Ctx,
   args: JudgeArgs,
   row: JudgmentRow | undefined,
-): Promise<{ claimTime: Date; hadJudgment: boolean } | null> {
+): Promise<{ claimTime: Date; hadJudgment: boolean; priorCreatedAt: Date | null } | null> {
   const db = ctx.db<typeof schema>();
   const claimTime = new Date();
   if (!row) {
@@ -854,7 +870,7 @@ async function tryClaimJudgment(
       })
       .onConflictDoNothing()
       .returning();
-    return inserted.length > 0 ? { claimTime, hadJudgment: false } : null;
+    return inserted.length > 0 ? { claimTime, hadJudgment: false, priorCreatedAt: null } : null;
   }
   const staleGenerating =
     row.state === "generating" && Date.now() - row.createdAt.getTime() > CLAIM_TTL_MS;
@@ -873,7 +889,7 @@ async function tryClaimJudgment(
     )
     .returning();
   return updated.length > 0
-    ? { claimTime, hadJudgment: row.judgment !== "" }
+    ? { claimTime, hadJudgment: row.judgment !== "", priorCreatedAt: row.createdAt }
     : null;
 }
 
@@ -888,9 +904,28 @@ async function runJudge(ctx: Ctx, args: JudgeArgs): Promise<JudgeResult> {
   });
   const db = ctx.db<typeof schema>();
   const deadline = Date.now() + WAIT_DEADLINE_MS;
+  const packetHash = packetHashOf(args.packet);
+  // force の受け入れ判定の基準: 最初に読んだ時点の判定文。時刻で比べると
+  // 同じミリ秒の完了や、失敗時に復旧した旧判定を「開始後の生成」と誤認するため、
+  // 判定文そのものが基準から変わったかどうかで見る。
+  let baselineJudgment: string | null | undefined;
   while (true) {
     const row = await readJudgment(ctx, args.draftId, args.deckIndex);
-    if (row && row.state === "done" && row.judgment && !args.force) {
+    if (baselineJudgment === undefined) {
+      baselineJudgment = row ? row.judgment : null;
+    }
+    // 保存済み判定を返してよいのは、材料（パケット）が同じ場合だけ。
+    // 進行中イベントの戦績確定やデータ更新でパケットが変われば作り直す。
+    // force の場合は、この呼び出しの開始後に完了した生成だけを受け入れる
+    // （同時forceで待つ側が、相手の再生成を受け取って二重生成を避けるため。
+    // 相手の生成が失敗して旧判定が復旧した場合は受け入れず、自分で生成する）。
+    const forceSatisfied =
+      !args.force ||
+      baselineJudgment === null ||
+      (row !== undefined && row.judgment !== baselineJudgment);
+    const acceptable =
+      row && row.state === "done" && row.judgment && row.packetHash === packetHash && forceSatisfied;
+    if (acceptable) {
       const reviewId = await ensureReviewForJudgment(ctx, args, row.judgment, row.pickReview);
       return {
         ok: true,
@@ -915,7 +950,7 @@ async function runJudge(ctx: Ctx, args: JudgeArgs): Promise<JudgeResult> {
         if (claim.hadJudgment) {
           await db
             .update(schema.judgments)
-            .set({ state: "done" })
+            .set({ state: "done", createdAt: claim.priorCreatedAt ?? claim.claimTime })
             .where(
               and(
                 eq(schema.judgments.draftId, args.draftId),
@@ -938,11 +973,11 @@ async function runJudge(ctx: Ctx, args: JudgeArgs): Promise<JudgeResult> {
         }
         return fail("判定の生成に失敗しました。時間を置いて再試行してください。");
       }
-      await db
+      const completed = await db
         .update(schema.judgments)
         .set({
           state: "done",
-          packetHash: packetHashOf(args.packet),
+          packetHash,
           judgment: out.judgment,
           pickReview: out.pickReview,
           createdAt: new Date(),
@@ -954,7 +989,16 @@ async function runJudge(ctx: Ctx, args: JudgeArgs): Promise<JudgeResult> {
             eq(schema.judgments.state, "generating"),
             eq(schema.judgments.createdAt, claim.claimTime),
           ),
-        );
+        )
+        .returning();
+      if (completed.length === 0) {
+        // 生成中に主張が引き継がれていた。自分の生成結果で上書きせず、
+        // 保存済みの状態を読み直してそちらに従う。
+        if (Date.now() > deadline) {
+          return fail("判定中です。少し待ってから再試行してください。");
+        }
+        continue;
+      }
       const reviewId = await ensureReviewForJudgment(ctx, args, out.judgment, out.pickReview);
       ctx.invalidateQueries();
       return {
@@ -979,7 +1023,9 @@ async function runJudge(ctx: Ctx, args: JudgeArgs): Promise<JudgeResult> {
 const inFlightJudges = new Map<string, Promise<JudgeResult>>();
 
 function judgeShared(ctx: Ctx, args: JudgeArgs): Promise<JudgeResult> {
-  const key = `${args.draftId}:${args.deckIndex}`;
+  // force の有無と材料（パケット）が違う呼び出しは相乗りさせない。
+  // 相乗りすると、別パケットの再判定が生成中の判定に吸収されて消えるため。
+  const key = `${args.draftId}:${args.deckIndex}:${args.force ? "force" : "auto"}:${packetHashOf(args.packet)}`;
   const existing = inFlightJudges.get(key);
   if (existing) return existing;
   const p = runJudge(ctx, args).finally(() => {

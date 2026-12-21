@@ -197,6 +197,35 @@ describe("analyzePicks: 比較対象がないピックを数えない（#3）", 
     expect(pk.inColorTop).toBe(13);
     expect(pk.flags.length).toBe(6);
   });
+
+  test("自色除去の提示場面が分母として数えられる", () => {
+    const pk = analyzePicks(
+      [
+        "P1P1 取: Planetary Bombardment",
+        "流: Munitions Enthusiast",
+        "P1P2 取: Munitions Enthusiast",
+        "流: Plasma Cascade",
+        "P1P3 取: Dominion Supervisor",
+        "流: Plasma Cascade、Not A Real Card XYZ",
+      ].join("\n"),
+      "RG",
+      true,
+    );
+    // 未照合を含むP1P3は提示の集計からも外れる。
+    expect(pk.removalOfferScenes).toBe(2);
+    expect(pk.removalTakenScenes).toBe(1);
+    expect(pk.passedOwnRemovalScenes).toBe(1);
+  });
+
+  test("サンプルドらフトでは除去の提示自体が少ないことが数値で出る", () => {
+    const pk = analyzePicks(SAMPLE_PICKLOG, "RG", true);
+    expect(pk.removalOfferScenes).toBe(3);
+    expect(pk.removalTakenScenes).toBe(1);
+    expect(pk.passedOwnRemovalScenes).toBe(3);
+    expect(pk.passedOwnRemoval.map((x) => x.label)).toEqual(["P1P1", "P2P1", "P2P4"]);
+    const packet = buildPacket(analyze(SAMPLE_DECK, "2勝3敗", SAMPLE_PICKLOG));
+    expect(packet).toContain("提示 3場面（取った1・流した3）");
+  });
 });
 
 describe("analyze: 未照合カードがある場合の確率計算（#6）", () => {

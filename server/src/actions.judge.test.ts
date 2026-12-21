@@ -2,7 +2,7 @@
 // フェイクDBは、judgments の主張（state遷移）と reviews の部分一意インデックス
 // （draft_id <> '' のときだけ (draft_id, deck_index) が一意）の意味まで再現する。
 import { describe, test, expect, beforeEach } from "bun:test";
-import { Actions } from "./actions";
+import { Actions, packetHashOf } from "./actions";
 import * as schema from "./schema";
 
 const DRAFT_ID = "0123456789abcdef0123456789abcdef";
@@ -297,8 +297,11 @@ describe("自動判定", () => {
     setTimeout(() => {
       const row = judgments.get(`${DRAFT_ID}:2`)!;
       row.state = "done";
+      // 実コードの完了書き込みと同様、材料のハッシュも揃える
+      row.packetHash = packetHashOf(judgeArgs().packet);
       row.judgment = "他ワーカーの判定文。".repeat(12);
       row.pickReview = "他ワーカーのピックレビュー。".repeat(12);
+      row.createdAt = new Date();
     }, 300);
     const r = await judgeDraft(ctx, judgeArgs());
     expect(r.ok).toBe(true);
@@ -355,5 +358,107 @@ describe("自動判定", () => {
     expect(r.cached).toBe(false);
     expect(inferenceCalls).toBe(2);
     expect(reviews.length).toBe(2);
+  });
+
+  test("パケットが変わったら保存済み判定を返さず再生成する", async () => {
+    const r1 = await judgeDraft(ctx, judgeArgs({ packet: "進行中のパケット（2勝1敗）", record: "2勝1敗" }));
+    expect(r1.cached).toBe(false);
+    // イベント終了後に戦績が確定し、パケットが変わった再入力
+    const r2 = await judgeDraft(ctx, judgeArgs({ packet: "確定後のパケット（6勝3敗）", record: "6勝3敗" }));
+    expect(r2.cached).toBe(false);
+    expect(inferenceCalls).toBe(2);
+    expect(r2.judgment).not.toBe(r1.judgment);
+    // 同じパケットの再入力では再生成しない
+    const r3 = await judgeDraft(ctx, judgeArgs({ packet: "確定後のパケット（6勝3敗）", record: "6勝3敗" }));
+    expect(r3.cached).toBe(true);
+    expect(inferenceCalls).toBe(2);
+  });
+
+  test("再生成時は履歴の戦績・デッキ本文も新しい内容へ更新される", async () => {
+    await judgeDraft(ctx, judgeArgs({ packet: "旧パケット", record: "2勝1敗", deckText: "Deck\n1 Old Card\n" }));
+    await judgeDraft(ctx, judgeArgs({ packet: "新パケット", record: "6勝3敗", deckText: "Deck\n1 New Card\n" }));
+    expect(reviews.length).toBe(1);
+    expect(reviews[0]!.record).toBe("6勝3敗");
+    expect(reviews[0]!.deckText).toBe("Deck\n1 New Card\n");
+  });
+
+  test("別ワーカーの同時forceでも推論は1回だけ", async () => {
+    await judgeDraft(ctx, judgeArgs());
+    expect(inferenceCalls).toBe(1);
+    const modB = await import("./actions?workerB" as any);
+    const judgeDraftB = (modB as any).Actions.judgeDraft.handler as typeof judgeDraft;
+    inferenceGated = true;
+    const pA = judgeDraft(ctx, judgeArgs({ force: true }));
+    const pB = judgeDraftB(ctx, judgeArgs({ force: true }));
+    await new Promise((r) => setTimeout(r, 50));
+    const releaser = setInterval(() => inferenceRelease?.(), 30);
+    const [rA, rB] = await Promise.all([pA, pB]);
+    clearInterval(releaser);
+    expect(rA.ok).toBe(true);
+    expect(rB.ok).toBe(true);
+    // 初回の1回＋同時forceでの再生成1回だけ
+    expect(inferenceCalls).toBe(2);
+    expect(rA.judgment).toBe(rB.judgment);
+    expect(reviews.length).toBe(1);
+  });
+
+  test("生成中に別パケットのforceが来たら、そのパケットで判定し直す", async () => {
+    inferenceGated = true;
+    const p1 = judgeDraft(ctx, judgeArgs({ packet: "パケットA" }));
+    await new Promise((r) => setTimeout(r, 20));
+    const p2 = judgeDraft(ctx, judgeArgs({ packet: "パケットB", force: true }));
+    await new Promise((r) => setTimeout(r, 20));
+    const releaser = setInterval(() => inferenceRelease?.(), 30);
+    const [r1, r2] = await Promise.all([p1, p2]);
+    clearInterval(releaser);
+    expect(r1.ok).toBe(true);
+    expect(r2.ok).toBe(true);
+    // Aの生成1回＋Bのための再生成1回
+    expect(inferenceCalls).toBe(2);
+    expect(r2.judgment).not.toBe(r1.judgment);
+    expect(reviews.length).toBe(1);
+    expect(reviews[0]!.judgment).toBe(r2.judgment);
+  });
+
+  test("相手の再生成が失敗したら旧判定を受け入れず自分で生成を試みる", async () => {
+    const r1 = await judgeDraft(ctx, judgeArgs());
+    expect(inferenceCalls).toBe(1);
+    const modB = await import("./actions?workerB" as any);
+    const judgeDraftB = (modB as any).Actions.judgeDraft.handler as typeof judgeDraft;
+    inferenceGated = true;
+    inferenceFails = true;
+    const pA = judgeDraft(ctx, judgeArgs({ force: true }));
+    await new Promise((r) => setTimeout(r, 30));
+    const pB = judgeDraftB(ctx, judgeArgs({ force: true }));
+    const releaser = setInterval(() => inferenceRelease?.(), 30);
+    const [rA, rB] = await Promise.all([pA, pB]);
+    clearInterval(releaser);
+    expect(rA.ok).toBe(false);
+    // Bは復旧した旧判定を「再生成済み」と受け入れず、自分でも生成を試みて失敗する
+    expect(rB.ok).toBe(false);
+    expect(inferenceCalls).toBe(3);
+    inferenceFails = false;
+    const r3 = await judgeDraft(ctx, judgeArgs());
+    expect(r3.cached).toBe(true);
+    expect(r3.judgment).toBe(r1.judgment);
+  });
+
+  test("主張が引き継がれたら古い生成結果で上書きしない", async () => {
+    inferenceGated = true;
+    const p = judgeDraft(ctx, judgeArgs());
+    await new Promise((r) => setTimeout(r, 20));
+    // 別ワーカーが引き継いで完了した状態を再現する
+    const row = judgments.get(`${DRAFT_ID}:2`)!;
+    row.state = "done";
+    row.judgment = "引き継ぎ側の判定文。".repeat(12);
+    row.pickReview = "引き継ぎ側のピックレビュー。".repeat(12);
+    row.createdAt = new Date();
+    inferenceRelease?.();
+    const r = await p;
+    expect(r.ok).toBe(true);
+    expect(r.judgment).toBe(row.judgment);
+    expect(reviews.length).toBe(1);
+    expect(reviews[0]!.judgment).toBe(row.judgment);
+    expect(judgments.get(`${DRAFT_ID}:2`)!.judgment).toBe(row.judgment);
   });
 });
