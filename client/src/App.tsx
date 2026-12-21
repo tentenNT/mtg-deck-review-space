@@ -19,6 +19,7 @@ FORMAT_MEAN_GIH,
 type Analysis,
 type CardRow,
 } from "./analysis";
+import { parseMarkdownBlocks, type InlineSegment } from "./markdown";
 
 const FIELDS = actionFields<typeof Actions>();
 
@@ -366,13 +367,14 @@ function CreateTab({ onSaved }: { onSaved: () => void }) {
                     ? "保存済みの判定です（再生成していません）。履歴にも保存されています。"
                     : "判定を生成し、履歴に保存しました。"}
                 </p>
-                <pre className="mt-2 overflow-x-auto rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] p-3 text-sm leading-relaxed whitespace-pre-wrap">
-                  {judgeResult.judgment}
-                </pre>
+                <h3 className="mt-3 text-sm font-bold">判定文（自動）</h3>
+                <div className="mt-2">
+                  <MarkdownView text={judgeResult.judgment} />
+                </div>
                 <h3 className="mt-4 text-sm font-bold">ピックレビュー（自動）</h3>
-                <pre className="mt-2 overflow-x-auto rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] p-3 text-sm leading-relaxed whitespace-pre-wrap">
-                  {judgeResult.pickReview}
-                </pre>
+                <div className="mt-2">
+                  <MarkdownView text={judgeResult.pickReview} />
+                </div>
                 <div className="mt-3 flex flex-wrap gap-2">
                   <button
                     type="button"
@@ -403,6 +405,109 @@ function CreateTab({ onSaved }: { onSaved: () => void }) {
         </div>
       )}
     </section>
+  );
+}
+
+// 判定文・ピックレビュー文の共通表示。判定生成画面と履歴画面で同じ見た目にする。
+function InlineText({ segments }: { segments: InlineSegment[] }) {
+  return (
+    <>
+      {segments.map((s, i) =>
+        s.bold ? (
+          <strong key={i} className="font-bold">
+            {s.text}
+          </strong>
+        ) : s.code ? (
+          <code key={i} className="rounded bg-[var(--surface)] px-1 font-mono text-[0.85em]">
+            {s.text}
+          </code>
+        ) : (
+          <span key={i}>{s.text}</span>
+        ),
+      )}
+    </>
+  );
+}
+
+function MarkdownView({ text }: { text: string }) {
+  const blocks = parseMarkdownBlocks(text);
+  return (
+    <div className="rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] p-3 text-sm leading-relaxed">
+      {blocks.map((b, i) => {
+        if (b.type === "heading") {
+          const cls =
+            b.level === 1
+              ? "mt-3 text-base font-bold first:mt-0"
+              : b.level === 2
+                ? "mt-3 text-sm font-bold first:mt-0"
+                : "mt-2 text-sm font-semibold first:mt-0";
+          return (
+            <p key={i} className={cls}>
+              <InlineText segments={b.segments} />
+            </p>
+          );
+        }
+        if (b.type === "paragraph") {
+          return (
+            <p key={i} className="mt-2 first:mt-0">
+              <InlineText segments={b.segments} />
+            </p>
+          );
+        }
+        if (b.type === "list") {
+          const items = b.items.map((item, j) => (
+            <li key={j}>
+              <InlineText segments={item} />
+            </li>
+          ));
+          return b.ordered ? (
+            <ol key={i} className="mt-2 list-decimal space-y-1 pl-5 first:mt-0">
+              {items}
+            </ol>
+          ) : (
+            <ul key={i} className="mt-2 list-disc space-y-1 pl-5 first:mt-0">
+              {items}
+            </ul>
+          );
+        }
+        if (b.type === "table") {
+          return (
+            <div key={i} className="mt-2 overflow-x-auto first:mt-0">
+              <table className="w-full border-collapse text-left">
+                <thead>
+                  <tr>
+                    {b.header.map((cell, j) => (
+                      <th key={j} className="border border-[var(--border)] px-2 py-1 font-bold">
+                        <InlineText segments={cell} />
+                      </th>
+                    ))}
+                  </tr>
+                </thead>
+                <tbody>
+                  {b.rows.map((row, j) => (
+                    <tr key={j}>
+                      {row.map((cell, k) => (
+                        <td key={k} className="border border-[var(--border)] px-2 py-1">
+                          <InlineText segments={cell} />
+                        </td>
+                      ))}
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          );
+        }
+        return (
+          <blockquote
+            key={i}
+            className="mt-2 border-l-2 border-[var(--border)] pl-3 text-[var(--dim)] first:mt-0"
+          >
+            <InlineText segments={b.segments} />
+          </blockquote>
+        );
+      })}
+    </div>
   );
 }
 
@@ -966,47 +1071,68 @@ function DetailTab({ id, onBack }: { id: number; onBack: () => void }) {
       </div>
 
       <SectionTitle>判定文</SectionTitle>
-      <p className="mt-1 text-sm text-[var(--dim)]">
-        てんこがチャットで書いた判定文を貼って保存できます。
-      </p>
-      <textarea
-        {...FIELDS.saveJudgment.judgment}
-        aria-label="判定文"
-        value={judgmentValue}
-        onChange={(e) => setJudgment(e.target.value)}
-        rows={10}
-        placeholder="判定文をここに貼ってください"
-        className="mt-2 w-full rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] p-3 text-sm leading-relaxed"
-      />
-      <button
-        type="button"
-        disabled={saveJudgment.isPending}
-        onClick={() => saveJudgment.mutate(judgmentValue)}
-        className="mt-3 min-h-12 w-full rounded-[var(--radius)] bg-[var(--accent)] px-4 py-3 text-base font-bold text-[var(--on-accent)] disabled:opacity-50"
-      >
-        {saveJudgment.isPending ? "保存中…" : "判定文を保存"}
-      </button>
+      {review.judgment ? (
+        <div className="mt-2">
+          <MarkdownView text={review.judgment} />
+        </div>
+      ) : (
+        <p className="mt-1 text-sm text-[var(--dim)]">判定文はまだありません。</p>
+      )}
+      <details className="mt-2">
+        <summary className="min-h-9 cursor-pointer py-2 text-sm font-medium text-[var(--dim)]">
+          判定文の原文を編集する（チャットで書いた判定文の貼り付け保存）
+        </summary>
+        <textarea
+          {...FIELDS.saveJudgment.judgment}
+          aria-label="判定文"
+          value={judgmentValue}
+          onChange={(e) => setJudgment(e.target.value)}
+          rows={10}
+          placeholder="判定文をここに貼ってください"
+          className="mt-2 w-full rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] p-3 text-sm leading-relaxed"
+        />
+        <button
+          type="button"
+          disabled={saveJudgment.isPending}
+          onClick={() => saveJudgment.mutate(judgmentValue)}
+          className="mt-3 min-h-12 w-full rounded-[var(--radius)] bg-[var(--accent)] px-4 py-3 text-base font-bold text-[var(--on-accent)] disabled:opacity-50"
+        >
+          {saveJudgment.isPending ? "保存中…" : "判定文を保存"}
+        </button>
+      </details>
       <SectionTitle>ピックレビュー文</SectionTitle>
-      <p className="mt-1 text-sm text-[var(--dim)]">
-        てんこがチャットで書いたピックレビューを貼って保存できます。上のピック考慮アドバイスは機械判定の一次選別で、最終判断はこちらに残ります。
-      </p>
-      <textarea
-        {...FIELDS.savePickReview.pickReview}
-        aria-label="ピックレビュー文"
-        value={pickReviewValue}
-        onChange={(e) => setPickReview(e.target.value)}
-        rows={10}
-        placeholder="ピックレビュー文をここに貼ってください"
-        className="mt-2 w-full rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] p-3 text-sm leading-relaxed"
-      />
-      <button
-        type="button"
-        disabled={savePickReview.isPending}
-        onClick={() => savePickReview.mutate(pickReviewValue)}
-        className="mt-3 min-h-12 w-full rounded-[var(--radius)] bg-[var(--accent)] px-4 py-3 text-base font-bold text-[var(--on-accent)] disabled:opacity-50"
-      >
-        {savePickReview.isPending ? "保存中…" : "ピックレビュー文を保存"}
-      </button>
+      {review.pickReview ? (
+        <div className="mt-2">
+          <MarkdownView text={review.pickReview} />
+        </div>
+      ) : (
+        <p className="mt-1 text-sm text-[var(--dim)]">ピックレビュー文はまだありません。</p>
+      )}
+      <details className="mt-2">
+        <summary className="min-h-9 cursor-pointer py-2 text-sm font-medium text-[var(--dim)]">
+          ピックレビュー文の原文を編集する（チャットで書いた文の貼り付け保存）
+        </summary>
+        <p className="mt-1 text-sm text-[var(--dim)]">
+          上のピック考慮アドバイスは機械判定の一次選別で、最終判断はこちらに残ります。
+        </p>
+        <textarea
+          {...FIELDS.savePickReview.pickReview}
+          aria-label="ピックレビュー文"
+          value={pickReviewValue}
+          onChange={(e) => setPickReview(e.target.value)}
+          rows={10}
+          placeholder="ピックレビュー文をここに貼ってください"
+          className="mt-2 w-full rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] p-3 text-sm leading-relaxed"
+        />
+        <button
+          type="button"
+          disabled={savePickReview.isPending}
+          onClick={() => savePickReview.mutate(pickReviewValue)}
+          className="mt-3 min-h-12 w-full rounded-[var(--radius)] bg-[var(--accent)] px-4 py-3 text-base font-bold text-[var(--on-accent)] disabled:opacity-50"
+        >
+          {savePickReview.isPending ? "保存中…" : "ピックレビュー文を保存"}
+        </button>
+      </details>
       {notice && (
         <p role="status" className="mt-2 text-sm text-[var(--dim)]">
           {notice}
