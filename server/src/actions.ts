@@ -1,3 +1,7 @@
+// actions.ts — サーバー側アクション。
+// 17Lands JSONの取得（イベント結果→デッキ全件→ドラフト、draft_id単位キャッシュ、
+// 403・429では即停止）と、レビュー履歴の保存・取得を担う。
+// アカウント系IDと試合中の詳細は保存も返却もしない。
 import { defineAction, z, type ActionsModule, type Ctx } from "@hatch/space-sdk";
 import { desc, eq } from "drizzle-orm";
 import * as schema from "./schema";
