@@ -1,0 +1,230 @@
+// analysis.ts の回帰テスト（Issue #3 / #6）。
+// 実行: bun test
+import { describe, expect, test } from "bun:test";
+import { analyze, analyzePicks, buildPacket } from "./analysis";
+
+const SAMPLE_PICKLOG = `P1P1 取: Munitions Enthusiast
+流: Sela, Tal Shiar Paradox、Conquest Mission、Organic Avulsion Unit、Combadge、Shuttle Ace、Humpback Whales、Obsidian Order Operative、Stray from History、Planetary Bombardment、Reckless Impulse、Astute Terraformer、I'm a Doctor, Not a . . .、Risa
+P1P2 取: Munitions Enthusiast
+流: Command Subadjunct、Jake Sisko, War Correspondent、Constable Odo、Dal R'El, Augment Orphan、Malfunctioning Holodeck、Cetacean Ops、Assault Drone、Cha'DIch Investigator、Reckless Impulse、First Contact、Photosynthetic Physician、Romulus
+P1P3 取: David and Carol Marcus, Creators
+流: Vengeance Mission、Gray and Adira, Forever Joined、Seven of Nine、Tactical Officer、Make It So、Cha'DIch Investigator、Tenacious Drone、Horta、Dathon and Picard at El-Adrel、I'm a Doctor, Not a . . .、Ferenginar
+P1P4 取: Captain's Tutelage
+流: Cloak and Phaser、Sickbay、Locutus, the One Who Speaks、Phlox, Unorthodox Doctor、Emergency Medical Hologram、Malfunctioning Holodeck、Humpback Whales、Open Communications、I'm a Doctor, Not a . . .、Island
+P1P5 取: Cleveland Booker, Empath
+流: Data, New Life、Targ Wrangler、Andromedan Automatons、Malfunctioning Holodeck、Suurok-Class Science Vessel、Battle-Scarred Survivalist、Genesis Effect、I'm a Doctor, Not a . . .、Vulcan
+P1P6 取: Class-F Shuttlecraft
+流: 70,000 Light-Years from Home、Command Decision、Pure Energy、Melkotian Adjudicator、Pattern Buffer Preservation、Tenacious Drone、Photosynthetic Physician、Plains
+P1P7 取: U.S.S. Excelsior, Cutting Edge
+流: Zefram Cochrane, Warp Pioneer、Organic Avulsion Unit、Tell Me What You See、DOT-7 Repair Squad、Cetacean Ops、Cloistered Telepath、Mountain
+P1P8 取: Academy Instructor
+流: Kirk, Commanding Officer、Emergency Holographic Crew、Humpback Whales、A Good Day to Die、Relentless Drednok、Forest
+P1P9 取: Shuttle Ace
+流: Conquest Mission、Combadge、Humpback Whales、Obsidian Order Operative、Stray from History
+P1P10 取: Photosynthetic Physician
+流: Constable Odo、Cetacean Ops、Cha'DIch Investigator、Romulus
+P1P11 取: Dathon and Picard at El-Adrel
+流: Vengeance Mission、Gray and Adira, Forever Joined、Cha'DIch Investigator
+P1P12 取: I'm a Doctor, Not a . . .
+流: Open Communications、Island
+P1P13 取: I'm a Doctor, Not a . . .
+流: Suurok-Class Science Vessel
+P1P14 取: Plains
+P2P1 取: Sacred Foundry
+流: The City on the Edge of Forever、Ghost of Illyria、Storied Veteran、The Naked Time、Species 8472、Malfunctioning Holodeck、Pet Sehlat、Starfleet Spanner Jockey、Battle-Scarred Survivalist、Dahar Master、Common Goal、Warp Core、Earth, Sector 001
+P2P2 取: Dal R'El, Augment Orphan
+流: Test of Conviction、Gabriel Lorca, Mirror Menace、Warp Speed、Command Decision、DOT-7 Repair Squad、Make It So、Assault Drone、Cha'DIch Investigator、Horta、Dominion Supervisor、I'm a Doctor, Not a . . .、Andoria
+P2P3 取: The Naked Time
+流: Test of Conviction、Warp Speed、Federation Field Medic、Pure Energy、Cloistered Telepath、Federation Probe、Cha'DIch Investigator、He's Dead, Jim、Reckless Impulse、Dominion Assault Force、Plains
+P2P4 取: Common Goal
+流: Storied Veteran、Neelix, Moral Support、Pet Sehlat、Starfleet Spanner Jockey、Rogue Artificial Intelligence、Plasma Cascade、Reckless Impulse、Dathon and Picard at El-Adrel、Cybernetic Specialist、Qo'noS
+P2P5 取: Starfleet Security
+流: Organic Avulsion Unit、The Naked Time、Test of Courage、Lore, Positronic Provocateur、Cloistered Telepath、Automated Warfare System、Cha'DIch Investigator、Saurian Explorer、Swamp
+P2P6 取: Dominion Assault Force
+流: Exploratory Mission、Saru, Unthreatened、Andromedan Automatons、Marooned、Obsidian Order Operative、Starfleet Security、Cold-Blooded Crew、Bajor
+P2P7 取: Una Chin-Riley, Number One
+流: Shields Up!、Consider the Prime Directive、Cha'DIch Investigator、Obsidian Order Operative、Horta、Silicate Surveyor、Moopsy
+P2P8 取: Sickbay
+流: Conquest Mission、Red Alert!、Pet Sehlat、Cetacean Ops、Cha'DIch Investigator、Tricorder
+P2P9 取: The Naked Time
+流: Species 8472、Pet Sehlat、Starfleet Spanner Jockey、Battle-Scarred Survivalist、Warp Core
+P2P10 取: I'm a Doctor, Not a . . .
+流: Gabriel Lorca, Mirror Menace、Warp Speed、DOT-7 Repair Squad、Cha'DIch Investigator
+P2P11 取: Federation Field Medic
+流: Warp Speed、Pure Energy、Plains
+P2P12 取: Cybernetic Specialist
+流: Rogue Artificial Intelligence、Dathon and Picard at El-Adrel
+P2P13 取: Cha'DIch Investigator
+流: Swamp
+P2P14 取: Obsidian Order Operative
+P3P1 取: Saurian Explorer
+流: General Chang, Cold Warrior、Test of Conviction、Hoshi Sato, Exolinguist、Those Old Scientists、Adversary by Algorithm、Zero, Incorporeal Sensate、Free Borg Revolutionaries、Humpback Whales、Starfleet Spanner Jockey、He's Dead, Jim、Captain's Tutelage、I'm a Doctor, Not a . . .、Mountain
+P3P2 取: Dominion Supervisor
+流: Brad Boimler, Eager Ensign、Vulcan Mind-Meld、Isolinear Processor、The Traveler、Andromedan Automatons、Tactical Officer、Emergency Holographic Crew、Open Communications、Pattern Buffer Preservation、Captain's Tutelage、Perils of the Past、Cardassia Prime
+P3P3 取: Hologram Stalker
+流: H.M.S. Bounty, Unlikely Timeship、Dominion Saboteur、Exploratory Mission、Set Phasers to . . .、Vexing Drone、Suurok-Class Science Vessel、Tenacious Drone、Genesis Effect、Dominion Assault Force、I'm a Doctor, Not a . . .、Island
+P3P4 取: Dahar Master
+流: Academy Instructor、Test of Courage、Spatial Anomaly、Andromedan Automatons、Pure Energy、Guidance Failure、Relentless Drednok、Captain's Tutelage、Dathon and Picard at El-Adrel、Mountain
+P3P5 取: Dathon and Picard at El-Adrel
+流: Una Chin-Riley, Number One、Anthropological Mission、The Naked Time、Pet Sehlat、Humpback Whales、Interstellar Effigy、Cha'DIch Investigator、Obsidian Order Operative、Andoria
+P3P6 取: Starfleet Security
+流: Support Mission、Free Borg Revolutionaries、Guidance Failure、Open Communications、Dominion Assault Force、Photosynthetic Physician、Warp Core、Risa
+P3P7 取: Class-F Shuttlecraft
+流: Zefram Cochrane, Warp Pioneer、Sickbay、Free Borg Revolutionaries、Set Phasers to . . .、Make It So、Dathon and Picard at El-Adrel、Vulcan
+P3P8 取: Warp Speed
+流: Emergency Medical Hologram、Free Borg Revolutionaries、Emergency Holographic Crew、Suus Mahna Practitioner、Stray from History、Island
+P3P9 取: Test of Conviction
+流: Those Old Scientists、Humpback Whales、Starfleet Spanner Jockey、I'm a Doctor, Not a . . .、Mountain
+P3P10 取: Perils of the Past
+流: Vulcan Mind-Meld、Tactical Officer、Emergency Holographic Crew、Open Communications
+P3P11 取: Dominion Saboteur
+流: Suurok-Class Science Vessel、I'm a Doctor, Not a . . .、Island
+P3P12 取: Captain's Tutelage
+流: Dathon and Picard at El-Adrel、Mountain
+P3P13 取: Anthropological Mission
+流: Obsidian Order Operative
+P3P14 取: Photosynthetic Physician
+`;
+
+const SAMPLE_DECK = `Deck
+1 Captain's Tutelage
+1 Dahar Master
+2 Munitions Enthusiast
+1 The Naked Time
+1 Perils of the Past
+2 Starfleet Security
+1 Common Goal
+1 Dathon and Picard at El-Adrel
+1 David and Carol Marcus, Creators
+1 Dominion Assault Force
+1 Dominion Supervisor
+1 Hologram Stalker
+2 I'm a Doctor, Not a . . .
+2 Photosynthetic Physician
+1 Saurian Explorer
+1 Cleveland Booker, Empath
+1 Dal R'El, Augment Orphan
+1 Class-F Shuttlecraft
+1 Cybernetic Specialist
+9 Mountain
+8 Forest
+
+Sideboard
+1 Federation Field Medic
+1 Shuttle Ace
+1 Test of Conviction
+1 Una Chin-Riley, Number One
+1 U.S.S. Excelsior, Cutting Edge
+1 Anthropological Mission
+1 Dominion Saboteur
+1 Cha'DIch Investigator
+1 Obsidian Order Operative
+1 Academy Instructor
+1 Captain's Tutelage
+1 The Naked Time
+1 Dathon and Picard at El-Adrel
+1 I'm a Doctor, Not a . . .
+1 Warp Speed
+1 Class-F Shuttlecraft
+1 Sickbay
+1 Sacred Foundry
+`;
+
+describe("analyzePicks: 比較対象がないピックを数えない（#3）", () => {
+  test("流したカードが空のピックは1位に加算されず、分母にも入らない", () => {
+    const pk = analyzePicks(
+      [
+        "P1P1 取: Munitions Enthusiast",
+        "流: Planetary Bombardment、Forest",
+        "P1P14 取: Plains",
+        "P2P13 取: Cha'DIch Investigator",
+        "流: Swamp",
+      ].join("\n"),
+      "RG",
+      false,
+    );
+    expect(pk.total).toBe(3);
+    expect(pk.comparable).toBe(1);
+    expect(pk.packTop).toBe(1);
+    expect(pk.inColorComparable).toBe(1);
+    expect(pk.inColorTop).toBe(1);
+  });
+
+  test("流したカードの一部だけ照合できないピックは比較不能になる", () => {
+    const pk = analyzePicks(
+      [
+        "P1P1 取: Munitions Enthusiast",
+        "流: Planetary Bombardment、Not A Real Card XYZ、Forest",
+        "P1P2 取: Munitions Enthusiast",
+        "流: Planetary Bombardment、Forest",
+      ].join("\n"),
+      "RG",
+      false,
+    );
+    expect(pk.total).toBe(2);
+    // 未照合を含むP1P1は比較集計から外れ、照合できたP1P2だけが対象になる。
+    expect(pk.comparable).toBe(1);
+    expect(pk.packTop).toBe(1);
+    expect(pk.inColorComparable).toBe(1);
+    expect(pk.inColorTop).toBe(1);
+  });
+
+  test("未照合を含むピックは流した自色除去と旗立てにも反映されない", () => {
+    const pk = analyzePicks(
+      [
+        "P1P1 取: Dominion Supervisor",
+        "流: Plasma Cascade、Not A Real Card XYZ",
+        "P1P2 取: Dominion Supervisor",
+        "流: Plasma Cascade",
+      ].join("\n"),
+      "RG",
+      false,
+    );
+    expect(pk.total).toBe(2);
+    expect(pk.comparable).toBe(1);
+    // 未照合を含むP1P1は除外され、照合できたP1P2だけが集計と旗立てに反映される。
+    expect(pk.passedOwnRemoval.map((x) => x.label)).toEqual(["P1P2"]);
+    expect(pk.passedOwnRemovalScenes).toBe(1);
+    expect(pk.flags.map((f) => f.label)).toEqual(["P1P2"]);
+  });
+
+  test("サンプルドらフトの集計が比較可能ベースになる", () => {
+    const pk = analyzePicks(SAMPLE_PICKLOG, "RG", true);
+    expect(pk.total).toBe(42);
+    expect(pk.comparable).toBe(38);
+    expect(pk.packTop).toBe(15);
+    expect(pk.inColorComparable).toBe(25);
+    expect(pk.inColorTop).toBe(13);
+    expect(pk.flags.length).toBe(6);
+  });
+});
+
+describe("analyze: 未照合カードがある場合の確率計算（#6）", () => {
+  test("未照合があると pOpen は null になり、枚数が分けて数えられる", () => {
+    const a = analyze(
+      ["Deck", "1 Munitions Enthusiast", "1 Not A Real Card XYZ", "9 Mountain", "8 Forest"].join("\n"),
+      "",
+      "",
+    );
+    expect(a.missingCount).toBe(1);
+    expect(a.deckSize).toBe(18);
+    expect(a.declaredSize).toBe(19);
+    expect(a.pOpen).toBeNull();
+    expect(buildPacket(a)).toContain("照合不可のため算出不可");
+  });
+
+  test("未照合がないサンプルデッキでは既存の確率が維持される", () => {
+    const a = analyze(SAMPLE_DECK, "2勝3敗", SAMPLE_PICKLOG);
+    expect(a.missingCount).toBe(0);
+    expect(a.deckSize).toBe(40);
+    expect(a.pOpen).not.toBeNull();
+    expect(Math.round((a.pOpen as number) * 1000) / 10).toBe(44.8);
+  });
+
+  test("サンプルの判定パケットは3,500文字以内で新しい集計表記を含む", () => {
+    const packet = buildPacket(analyze(SAMPLE_DECK, "2勝3敗", SAMPLE_PICKLOG));
+    expect(packet.length).toBeLessThanOrEqual(3500);
+    expect(packet).toContain("パック内GIH1位 15/38");
+    expect(packet).toContain("初手に2マナ生物がある確率 44.8%");
+  });
+});
