@@ -776,47 +776,46 @@ interface JudgeArgs {
 
 // 判定を履歴へ自動保存する。同じドラフト＋デッキの履歴が1件だけになることは、
 // reviews の部分一意インデックス（draft_id <> ''）がDB側で保証する。
-// 競合時は制約違反で失敗させず、既存行の判定文を更新してその行を返す（UPSERT）。
-async function ensureReviewForJudgment(
+// 保存は「judgments の現在の世代（generation と完了時刻）が、保存対象の判定の
+// 世代と一致する場合だけ」行う。この条件はUPSERT文自体のWHEREに含めるため、
+// 確認と書き込みの間に別ワーカーが新しい判定を確定させても、古い世代の
+// 内容で履歴を上書きすることはない（1文で原子的に判定される）。
+// 世代が進んでいて書けなかった場合は null を返し、呼び出し側は最新を読み直す。
+async function syncReviewForJudgment(
   ctx: Ctx,
   args: JudgeArgs,
   judgment: string,
   pickReview: string,
-): Promise<number> {
+  generation: number,
+  completedAt: Date,
+): Promise<number | null> {
   const db = ctx.db<typeof schema>();
+  const completedAtMs = completedAt.getTime();
+  const guard = sql`EXISTS (SELECT 1 FROM judgments WHERE draft_id = ${args.draftId} AND deck_index = ${args.deckIndex} AND generation = ${generation} AND created_at = ${completedAtMs})`;
+  const res = await db.run(sql`
+    INSERT INTO reviews (draft_id, deck_index, review_date, record, deck_text, judgment, pick_review, picklog_text, pick_flags, deck_summary, diff_summary, created_at)
+    SELECT ${args.draftId}, ${args.deckIndex}, ${args.reviewDate}, ${args.record}, ${args.deckText}, ${judgment}, ${pickReview}, ${args.picklogText}, ${args.pickFlags}, ${args.deckSummary}, ${args.diffSummary}, ${Date.now()}
+    WHERE ${guard}
+    ON CONFLICT (draft_id, deck_index) WHERE draft_id <> '' DO UPDATE SET
+      review_date = excluded.review_date,
+      record = excluded.record,
+      deck_text = excluded.deck_text,
+      judgment = excluded.judgment,
+      pick_review = excluded.pick_review,
+      picklog_text = excluded.picklog_text,
+      pick_flags = excluded.pick_flags,
+      deck_summary = excluded.deck_summary,
+      diff_summary = excluded.diff_summary
+    WHERE ${guard}
+  `);
+  if (!res || (res as { rowsAffected?: number }).rowsAffected === 0) return null;
   const [row] = await db
-    .insert(schema.reviews)
-    .values({
-      deckText: args.deckText,
-      record: args.record,
-      picklogText: args.picklogText,
-      pickFlags: args.pickFlags,
-      deckIndex: args.deckIndex,
-      draftId: args.draftId,
-      deckSummary: args.deckSummary,
-      diffSummary: args.diffSummary,
-      judgment,
-      pickReview,
-      reviewDate: args.reviewDate,
-    })
-    .onConflictDoUpdate({
-      target: [schema.reviews.draftId, schema.reviews.deckIndex],
-      targetWhere: sql`${schema.reviews.draftId} <> ''`,
-      // 判定文だけでなく、戦績やデッキ本文など材料側も新しい内容へ揃える。
-      // 進行中イベントの判定を終了後に作り直した場合、古い戦績が履歴に残らないため。
-      set: {
-        deckText: args.deckText,
-        record: args.record,
-        picklogText: args.picklogText,
-        pickFlags: args.pickFlags,
-        deckSummary: args.deckSummary,
-        diffSummary: args.diffSummary,
-        judgment,
-        pickReview,
-        reviewDate: args.reviewDate,
-      },
-    })
-    .returning();
+    .select({ id: schema.reviews.id })
+    .from(schema.reviews)
+    .where(
+      and(eq(schema.reviews.draftId, args.draftId), eq(schema.reviews.deckIndex, args.deckIndex)),
+    )
+    .limit(1);
   if (!row) throw new Error("履歴の保存に失敗しました");
   return row.id;
 }
@@ -942,7 +941,22 @@ async function runJudge(ctx: Ctx, args: JudgeArgs): Promise<JudgeResult> {
     const acceptable =
       row && row.state === "done" && row.judgment && row.packetHash === packetHash && forceSatisfied;
     if (acceptable) {
-      const reviewId = await ensureReviewForJudgment(ctx, args, row.judgment, row.pickReview);
+      const reviewId = await syncReviewForJudgment(
+        ctx,
+        args,
+        row.judgment,
+        row.pickReview,
+        row.generation,
+        row.createdAt,
+      );
+      if (reviewId === null) {
+        // 読み取り後に別ワーカーが新しい判定を確定させた。古い内容を返さず、
+        // 最新の状態を読み直してそちらに従う。
+        if (Date.now() > deadline) {
+          return fail("判定中です。少し待ってから再試行してください。");
+        }
+        continue;
+      }
       return {
         ok: true,
         judgment: row.judgment,
@@ -989,6 +1003,7 @@ async function runJudge(ctx: Ctx, args: JudgeArgs): Promise<JudgeResult> {
         }
         return fail("判定の生成に失敗しました。時間を置いて再試行してください。");
       }
+      const completedAt = new Date();
       const completed = await db
         .update(schema.judgments)
         .set({
@@ -997,7 +1012,7 @@ async function runJudge(ctx: Ctx, args: JudgeArgs): Promise<JudgeResult> {
           packetHash,
           judgment: out.judgment,
           pickReview: out.pickReview,
-          createdAt: new Date(),
+          createdAt: completedAt,
         })
         .where(
           and(
@@ -1016,7 +1031,22 @@ async function runJudge(ctx: Ctx, args: JudgeArgs): Promise<JudgeResult> {
         }
         continue;
       }
-      const reviewId = await ensureReviewForJudgment(ctx, args, out.judgment, out.pickReview);
+      const reviewId = await syncReviewForJudgment(
+        ctx,
+        args,
+        out.judgment,
+        out.pickReview,
+        claim.priorGeneration + 1,
+        completedAt,
+      );
+      if (reviewId === null) {
+        // 確定後に別ワーカーがさらに新しい判定を確定させた。履歴は新しい
+        // 世代に揃っているため、自分の結果で上書きせず最新を読み直す。
+        if (Date.now() > deadline) {
+          return fail("判定中です。少し待ってから再試行してください。");
+        }
+        continue;
+      }
       ctx.invalidateQueries();
       return {
         ok: true,

@@ -69,24 +69,80 @@ function matches(row: Record<string, any>, pairs: Record<string, unknown>): bool
   return true;
 }
 
+// 競合の割り込みを再現するためのフック（一度だけ発火する）。
+let onJudgmentCompleted: (() => Promise<void>) | null = null;
+let onJudgmentRead: (() => Promise<void>) | null = null;
+
+// sql テンプレートからパラメータだけを順に取り出す（フェイクの run 用）。
+function collectSqlParams(node: any, out: any[] = []): any[] {
+  if (node === null || node === undefined) return out;
+  if (Array.isArray(node)) {
+    for (const x of node) collectSqlParams(x, out);
+    return out;
+  }
+  if (typeof node === "object") {
+    if (Array.isArray(node.queryChunks)) return collectSqlParams(node.queryChunks, out);
+    // StringChunk（SQL本文の断片）はパラメータではない
+    if (Array.isArray(node.value) && node.value.every((x: any) => typeof x === "string")) return out;
+    if ("value" in node) { out.push(node.value); return out; }
+    out.push(node);
+    return out;
+  }
+  out.push(node);
+  return out;
+}
+
 function fakeDb() {
   return {
     select: () => ({
       from: (table: unknown) => ({
         where: (cond: any) => {
           const m = extractEqPairs(cond);
-          if (table === schema.judgments) {
-            return Promise.resolve(
-              [...judgments.values()].filter((r) => matches(r, m)).map((r) => ({ ...r })),
-            );
-          }
-          if (table === schema.reviews) {
-            return Promise.resolve(reviews.filter((r) => matches(r, m)).map((r) => ({ ...r })));
-          }
-          return Promise.resolve([]);
+          const compute = async (): Promise<any[]> => {
+            if (table === schema.judgments) {
+              const rows = [...judgments.values()].filter((r) => matches(r, m)).map((r) => ({ ...r }));
+              if (onJudgmentRead) {
+                const h = onJudgmentRead;
+                onJudgmentRead = null;
+                await h();
+              }
+              return rows;
+            }
+            if (table === schema.reviews) {
+              return reviews.filter((r) => matches(r, m)).map((r) => ({ ...r }));
+            }
+            return [];
+          };
+          const p = compute();
+          return {
+            then: (resolve: (x: any[]) => void, reject?: (e: any) => void) => p.then(resolve, reject),
+            limit: (n: number) => p.then((rows) => rows.slice(0, n)),
+          };
         },
       }),
     }),
+    // 世代ガード付きUPSERT（syncReviewForJudgment の生SQL）を解釈する。
+    // パラメータ順: 挿入値12件（末尾は created_at のミリ秒）、ガード4件
+    // （draftId, deckIndex, generation, createdAtMs）、更新側ガード4件（同値）。
+    run: async (sqlObj: any) => {
+      const params = collectSqlParams(sqlObj);
+      const [draftId, deckIndex, reviewDate, record, deckText, judgment, pickReview,
+        picklogText, pickFlags, deckSummary, diffSummary, createdAtMs,
+        gDraftId, gDeckIndex, gGeneration, gCreatedAtMs] = params;
+      // reviews.created_at は NOT NULL・DB側既定値なし。生SQLで省略すると
+      // 実DBでは制約違反になるため、フェイクでも同じ失敗を再現する。
+      if (typeof createdAtMs !== "number") {
+        throw new Error("NOT NULL constraint failed: reviews.created_at");
+      }
+      const jrow = judgments.get(`${gDraftId}:${gDeckIndex}`);
+      const guardOk = !!jrow && jrow.generation === gGeneration && jrow.createdAt.getTime() === gCreatedAtMs;
+      if (!guardOk) return { rowsAffected: 0 };
+      const existing = reviews.find((r) => r.draftId === draftId && r.deckIndex === deckIndex);
+      const values = { draftId, deckIndex, reviewDate, record, deckText, judgment, pickReview, picklogText, pickFlags, deckSummary, diffSummary };
+      if (existing) Object.assign(existing, values);
+      else reviews.push({ id: nextReviewId++, createdAt: new Date(createdAtMs), ...values });
+      return { rowsAffected: 1 };
+    },
     insert: (table: unknown) => ({
       values: (v: any) => ({
         returning: () => {
@@ -147,7 +203,15 @@ function fakeDb() {
             return out;
           };
           return {
-            returning: () => Promise.resolve(apply()),
+            returning: async () => {
+              const out = apply();
+              if (table === schema.judgments && v.state === "done" && out.length > 0 && onJudgmentCompleted) {
+                const h = onJudgmentCompleted;
+                onJudgmentCompleted = null;
+                await h();
+              }
+              return out;
+            },
             then: (resolve: (x: any[]) => void) => resolve(apply()),
           };
         },
@@ -229,6 +293,8 @@ describe("自動判定", () => {
     inferenceRelease = null;
     inferenceGated = false;
     inferenceSameText = false;
+    onJudgmentCompleted = null;
+    onJudgmentRead = null;
   });
 
   test("初回は生成して履歴へ自動保存する", async () => {
@@ -480,6 +546,45 @@ describe("自動判定", () => {
     const r3 = await judgeDraft(ctx, judgeArgs());
     expect(r3.cached).toBe(true);
     expect(r3.judgment).toBe(r1.judgment);
+  });
+
+  test("判定確定後に別ワーカーが新しい世代を確定しても履歴は古い判定へ巻き戻らない", async () => {
+    const modB = await import("./actions?workerB" as any);
+    const judgeDraftB = (modB as any).Actions.judgeDraft.handler as typeof judgeDraft;
+    let rB: any;
+    // Aが判定を judgments へ確定した直後（履歴保存前）に、Bの再判定を完了させる
+    onJudgmentCompleted = async () => {
+      rB = await judgeDraftB(ctx, judgeArgs({ force: true }));
+    };
+    const rA = await judgeDraft(ctx, judgeArgs());
+    expect(rB.ok).toBe(true);
+    expect(rA.ok).toBe(true);
+    // Aは自分の古い判定を履歴へ書かず、Bの判定に揃う
+    expect(rA.judgment).toBe(rB.judgment);
+    expect(judgments.get(`${DRAFT_ID}:2`)!.generation).toBe(2);
+    expect(judgments.get(`${DRAFT_ID}:2`)!.judgment).toBe(rB.judgment);
+    expect(reviews.length).toBe(1);
+    expect(reviews[0]!.judgment).toBe(rB.judgment);
+    expect(inferenceCalls).toBe(2);
+  });
+
+  test("キャッシュ読み取り後に別ワーカーが再判定しても古い内容を履歴へ書かない", async () => {
+    const r1 = await judgeDraft(ctx, judgeArgs());
+    expect(r1.ok).toBe(true);
+    const modB = await import("./actions?workerB" as any);
+    const judgeDraftB = (modB as any).Actions.judgeDraft.handler as typeof judgeDraft;
+    let rB: any;
+    // Aが保存済み判定を読み取った直後（履歴保存前）に、Bの再判定を完了させる
+    onJudgmentRead = async () => {
+      rB = await judgeDraftB(ctx, judgeArgs({ force: true }));
+    };
+    const rA = await judgeDraft(ctx, judgeArgs());
+    expect(rB.ok).toBe(true);
+    expect(rA.ok).toBe(true);
+    expect(rA.judgment).toBe(rB.judgment);
+    expect(reviews.length).toBe(1);
+    expect(reviews[0]!.judgment).toBe(rB.judgment);
+    expect(inferenceCalls).toBe(2);
   });
 
   test("主張が引き継がれたら古い生成結果で上書きしない", async () => {
