@@ -262,21 +262,58 @@ function parseCachedBundle(bundleJson: string | null | undefined): {
   return {};
 }
 
-async function savePartial(ctx: Ctx, draftId: string, partial: PartialBundle): Promise<void> {
+// 部分バンドルを保存する。保存済みの部分とは単調に合流させ（デッキは index 単位の和集合、
+// ピックログは空で上書きしない）、完成バンドルが既にある場合は上書きせずそれを返す。
+// 複数ワーカーが同時に走っても、完成済みキャッシュが部分バンドルへ退行しない。
+// event は置換セマンティクス: 呼び出し側が渡さなければ保存済み event も残さない
+// （進行中イベントの古い派生値を固定しないため。event は再取得できる）。
+async function savePartial(
+  ctx: Ctx,
+  draftId: string,
+  partial: PartialBundle,
+  opts?: { replaceDecks?: boolean },
+): Promise<DraftBundle | null> {
   const db = ctx.db<typeof schema>();
-  const bundleJson = JSON.stringify(partial);
+  const rows = await db
+    .select()
+    .from(schema.draftCache)
+    .where(eq(schema.draftCache.draftId, draftId));
+  const current = parseCachedBundle(rows[0]?.bundleJson);
+  if (current.complete) return current.complete;
+
+  const merged: PartialBundle = {
+    partial: true,
+    decks: partial.decks,
+    picklogText: partial.picklogText,
+    pickCount: partial.pickCount,
+  };
+  if (partial.event) merged.event = partial.event;
+  if (current.partial) {
+    if (!opts?.replaceDecks) {
+      const byIndex = new Map(current.partial.decks.map((d) => [d.index, d]));
+      for (const d of partial.decks) byIndex.set(d.index, d);
+      merged.decks = [...byIndex.values()].sort((a, b) => a.index - b.index);
+    }
+    if (!merged.picklogText && current.partial.picklogText) {
+      merged.picklogText = current.partial.picklogText;
+      merged.pickCount = current.partial.pickCount;
+    }
+  }
+
+  const bundleJson = JSON.stringify(merged);
   await db
     .insert(schema.draftCache)
-    .values({ draftId, picklogText: partial.picklogText, pickCount: partial.pickCount, bundleJson })
+    .values({ draftId, picklogText: merged.picklogText, pickCount: merged.pickCount, bundleJson })
     .onConflictDoUpdate({
       target: schema.draftCache.draftId,
       set: {
-        picklogText: partial.picklogText,
-        pickCount: partial.pickCount,
+        picklogText: merged.picklogText,
+        pickCount: merged.pickCount,
         bundleJson,
         fetchedAt: new Date(),
       },
     });
+  return null;
 }
 
 function asRecord(v: unknown): Record<string, unknown> {
@@ -458,6 +495,9 @@ async function loadDraftBundle(ctx: Ctx, draftId: string): Promise<LoadResult> {
   }
 
   // 1. イベント結果（派生値だけを保存する）
+  // 進行中（provisional）の event は部分バンドルへ保存しない。保存すると、イベント終了後の
+  // 再実行でも古い戦績・古いデッキ番号一覧のまま完成してしまうため、終了までは毎回取り直す。
+  let event: EventPart;
   if (!partial.event) {
     const detailsJson = asRecord(await fetch17Json(`/data/event_details?draft_id=${draftId}`));
     const metadata = asRecord(detailsJson.metadata);
@@ -497,10 +537,13 @@ async function loadDraftBundle(ctx: Ctx, draftId: string): Promise<LoadResult> {
     // 進行中：未完了の試合がある、または7勝・3敗のどちらにも達していない。
     const provisional = incomplete || (wins < 7 && losses < 3);
 
-    partial.event = { wins, losses, format, colors, indices, usage, lastDeckIndex, provisional };
-    await savePartial(ctx, draftId, partial);
+    event = { wins, losses, format, colors, indices, usage, lastDeckIndex, provisional };
+    if (!provisional) partial.event = event;
+    const done = await savePartial(ctx, draftId, partial);
+    if (done) return { bundle: done, cached: true };
+  } else {
+    event = partial.event;
   }
-  const event = partial.event;
 
   // 2. デッキ全件（未取得の分だけ）
   for (const index of event.indices) {
@@ -512,14 +555,16 @@ async function loadDraftBundle(ctx: Ctx, draftId: string): Promise<LoadResult> {
     const { text } = deckTextFromJson(data);
     const eventInfo = asRecord(data.event_info);
     partial.decks.push({ index, deckText: text, colors: asStr(eventInfo.deck_colors) || event.colors });
-    await savePartial(ctx, draftId, partial);
+    const done = await savePartial(ctx, draftId, partial);
+    if (done) return { bundle: done, cached: true };
   }
   const decks = [...partial.decks].sort((a, b) => a.index - b.index);
   if (!decks.some((d) => d.deckText.trim() !== "Deck")) {
     // 読み取れないデッキを掴んだまま固定しないよう、デッキ部分だけ捨てて
     // 次回の再実行で取り直せるようにする（イベント結果とピックログは残す）。
     partial.decks = [];
-    await savePartial(ctx, draftId, partial);
+    const done = await savePartial(ctx, draftId, partial, { replaceDecks: true });
+    if (done) return { bundle: done, cached: true };
     return { error: "デッキリストを読み取れませんでした。URLが自分のドラフトのものか確認してください。" };
   }
 
@@ -529,7 +574,8 @@ async function loadDraftBundle(ctx: Ctx, draftId: string): Promise<LoadResult> {
     const converted = picklogFromDraftJson(draftJson);
     partial.picklogText = converted.picklogText;
     partial.pickCount = converted.pickCount;
-    await savePartial(ctx, draftId, partial);
+    const done = await savePartial(ctx, draftId, partial);
+    if (done) return { bundle: done, cached: true };
   }
   const { picklogText, pickCount } = partial;
 
@@ -603,6 +649,13 @@ async function loadDraftBundle(ctx: Ctx, draftId: string): Promise<LoadResult> {
     picklogText,
     pickCount,
   };
+  if (event.provisional) {
+    // 進行中は完成バンドルとして固定しない。取得済みのデッキとピックログだけを残し、
+    // 次回はイベント結果だけを取り直して最終戦績で完成させる。
+    const done = await savePartial(ctx, draftId, partial);
+    if (done) return { bundle: done, cached: true };
+    return { bundle, cached: false };
+  }
   await db
     .insert(schema.draftCache)
     .values({ draftId, picklogText, pickCount, bundleJson: JSON.stringify(bundle) })
