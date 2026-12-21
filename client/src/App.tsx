@@ -452,7 +452,7 @@ function PickSection({ analysis: a }: { analysis: Analysis }) {
             </span>
             ・旗<span className="font-mono font-bold">{pk.flags.length}件</span>
             <span className="ml-2 text-xs text-[var(--dim)]">
-              （全{pk.total}ピック中、比較可能{pk.comparable}ピック）
+              （全{pk.total}ピック中、比較可能{pk.comparable}・自色内比較可能{pk.inColorComparable}）
             </span>
           </p>
           <ul className="mt-2 list-disc space-y-1 pl-5 text-sm leading-relaxed">

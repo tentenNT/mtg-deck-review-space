@@ -602,7 +602,7 @@ export function analyzePicks(text: string, pair: string, deckRemovalShort: boole
     );
   } else {
     advice.push(
-      `パック内GIH1位を${packTop}/${comparable}回、自色（${pair || "色不明"}）内1位を${inColorTop}/${inColorComparable}回取っています（全${total}ピック中、比較可能${comparable}ピック）。`,
+      `パック内GIH1位を${packTop}/${comparable}回、自色（${pair || "色不明"}）内1位を${inColorTop}/${inColorComparable}回取っています（全${total}ピック中、比較可能${comparable}・自色内比較可能${inColorComparable}）。`,
     );
     const removalHead = `自色除去（環境平均GIH${fmt1(FORMAT_MEAN_GIH * 100)}%以上）を流した場面は${scenes}件です。`;
     if (deckRemovalShort && scenes <= 3) {
@@ -687,20 +687,17 @@ export function buildPacket(a: Analysis): string {
   );
   L.push("フラグ: " + (a.flags.length ? a.flags.join(" / ") : "なし"));
   L.push(`## カード（GIH昇順） 日本語名(英語名)|cost|GIH|${a.pair}GIH|採用率|IIH|tags`);
-  for (const row of a.rows) {
-    const tags = [...row.info.roles, ...row.info.synergy].join("+");
+  const rowLine = (row: CardRow, withTags: boolean) => {
     const ag = row.archGih !== null ? fmt1(row.archGih * 100) : "-";
     const iih = `${row.info.iih >= 0 ? "+" : ""}${fmt1(row.info.iih)}`;
-    L.push(
-      `${row.count}x ${dispName(row.name)}|${row.info.cost}|${fmt1(row.info.gih * 100)}|${ag}|${fmt0(row.inclusion * 100)}%|${iih}|${tags}`,
-    );
-  }
-  if (a.staples.length) {
-    L.push("## トロフィー定番・未保有（採用率40%以上）");
-    for (const s of a.staples) {
-      L.push(`${dispName(s.name)}|${s.info.cost}|採用率${fmt0(s.rate * 100)}%|${s.info.roles.join("+")}`);
-    }
-  }
+    const base = `${row.count}x ${dispName(row.name)}|${row.info.cost}|${fmt1(row.info.gih * 100)}|${ag}|${fmt0(row.inclusion * 100)}%|${iih}`;
+    return withTags ? `${base}|${[...row.info.roles, ...row.info.synergy].join("+")}` : base;
+  };
+  const rowLines = a.rows.map((row) => rowLine(row, true));
+  const rowLinesNoTags = a.rows.map((row) => rowLine(row, false));
+  const stapleLines = a.staples.map(
+    (s) => `${dispName(s.name)}|${s.info.cost}|採用率${fmt0(s.rate * 100)}%|${s.info.roles.join("+")}`,
+  );
   const sideLines = a.sideCandidates.map(
     (row) =>
       `${row.count}x ${dispName(row.name)}|${row.info.cost}|${fmt1(row.info.gih * 100)}|${row.info.roles.join("+")}`,
@@ -709,54 +706,173 @@ export function buildPacket(a: Analysis): string {
     (row) =>
       `${row.count}x ${dispName(row.name)}|${row.info.cost}|${fmt1(row.info.gih * 100)}|${row.info.roles.join("+")}`,
   );
-  // ピックセクション: 集計2行＋旗最大8行（機械判定の一次選別）。
-  const pickLines: string[] = [];
+  // ピックセクション: 集計行（見出し・集計・除去場面）＋旗最大8行（機械判定の一次選別）。
+  // 文字数削減では旗行を先に落とせるよう、集計行と旗行を分けて持つ。
+  const pickHead: string[] = [];
+  const pickFlagLines: string[] = [];
+  let pickRemovalLineShort = "";
   if (a.pick && a.pick.total > 0) {
     const pk = a.pick;
-    pickLines.push("## ピック考慮（機械判定・一次選別）");
-    pickLines.push(
-      `パック内GIH1位 ${pk.packTop}/${pk.comparable}、自色（${a.pair}）内1位 ${pk.inColorTop}/${pk.inColorComparable}（全${pk.total}ピック中比較可能${pk.comparable}）`,
+    pickHead.push("## ピック考慮（機械判定・一次選別）");
+    pickHead.push(
+      `パック内GIH1位 ${pk.packTop}/${pk.comparable}、自色（${a.pair}）内1位 ${pk.inColorTop}/${pk.inColorComparable}（全${pk.total}ピック中、比較可能${pk.comparable}・自色内比較可能${pk.inColorComparable}）`,
     );
-    pickLines.push(
-      `自色除去（環境平均GIH${fmt1(FORMAT_MEAN_GIH * 100)}%以上）を流した場面 ${pk.passedOwnRemovalScenes}件` +
+    pickRemovalLineShort = `自色除去（環境平均GIH${fmt1(FORMAT_MEAN_GIH * 100)}%以上）を流した場面 ${pk.passedOwnRemovalScenes}件`;
+    pickHead.push(
+      pickRemovalLineShort +
         (pk.passedOwnRemoval.length
           ? `: ${pk.passedOwnRemoval.map((x) => `${x.label} ${jaName(x.name)}${fmt1(x.gih * 100)}`).join("、")}`
           : ""),
     );
-    for (const f of pk.flags) pickLines.push(f.line);
-    if (!pk.flags.length) pickLines.push("旗立てなし");
+    for (const f of pk.flags) pickFlagLines.push(f.line);
+    if (!pk.flags.length) pickFlagLines.push("旗立てなし");
   }
   const premiumLines = a.premiumRemoval.map(
     ({ color, items }) =>
       `${color}: ` + items.map((x) => `${jaName(x.name)} ${fmt1(x.gih * 100)}`).join(", "),
   );
 
-  // 全体3,500文字以内。超過時は環境除去→サイドボード候補の順に末尾から削る。
-  // カード行とピック旗は削らない。
+  // 全体3,500文字以内を保証する（Issue #5）。
+  // 超過時は補助情報から段階的に削る: 環境除去→サイドボード候補→スプラッシュ候補→
+  // トロフィー定番→ピック旗→除去場面の列挙→カード行のtags→カード行→デッキ使用節。
+  // 削り切っても超える場合は、省略マーカー付きで末尾を切り詰める。
+  const LIMIT = 3500;
   const side = [...sideLines];
+  const splash = [...splashLines];
+  const staples = [...stapleLines];
   const premium = [...premiumLines];
-  let sideTrimmed = false;
-  let premiumTrimmed = false;
-  const assemble = () =>
-    [
+  const deckLines = [...a.deckSection];
+  const pickFlags = [...pickFlagLines];
+  const rows = [...rowLines];
+  let rowsNoTags = false;
+  let removalListShortened = false;
+  const trimmed = {
+    premium: 0,
+    side: 0,
+    splash: 0,
+    staples: 0,
+    pickFlags: 0,
+    rows: 0,
+    deck: 0,
+  };
+  const omissionNote = () => {
+    const parts: string[] = [];
+    if (trimmed.premium) parts.push(`環境除去${trimmed.premium}行`);
+    if (trimmed.side) parts.push(`サイドボード候補${trimmed.side}行`);
+    if (trimmed.splash) parts.push(`スプラッシュ候補${trimmed.splash}行`);
+    if (trimmed.staples) parts.push(`トロフィー定番${trimmed.staples}行`);
+    if (trimmed.pickFlags) parts.push(`ピック旗${trimmed.pickFlags}行`);
+    if (removalListShortened) parts.push("流した除去の列挙");
+    if (rowsNoTags) parts.push("カード行のtags");
+    if (trimmed.rows) parts.push(`カード行${trimmed.rows}行`);
+    if (trimmed.deck) parts.push(`デッキ使用${trimmed.deck}行`);
+    return parts.length ? `（文字数上限のため省略: ${parts.join("、")}）` : "";
+  };
+  const assemble = () => {
+    const pickSection = [...pickHead];
+    if (removalListShortened && pickSection.length > 2) {
+      pickSection[2] = pickRemovalLineShort;
+    }
+    const note = omissionNote();
+    return [
       ...L,
-      ...(side.length || !sideTrimmed ? ["## サイドボード候補（同色、GIH降順 上位6）", ...side] : []),
+      ...rows,
+      ...(stapleLines.length && (staples.length || !trimmed.staples)
+        ? ["## トロフィー定番・未保有（採用率40%以上）", ...staples]
+        : []),
+      ...(side.length || !trimmed.side ? ["## サイドボード候補（同色、GIH降順 上位6）", ...side] : []),
       "## スプラッシュ候補（他色の除去のみ）",
-      ...splashLines,
-      ...(a.deckSection.length ? ["## デッキ使用", ...a.deckSection] : []),
-      ...pickLines,
-      ...(premium.length || !premiumTrimmed ? ["## 環境の除去（自色の上位）", ...premium] : []),
+      ...splash,
+      ...(a.deckSection.length ? ["## デッキ使用", ...deckLines] : []),
+      ...pickSection,
+      ...pickFlags,
+      ...(premium.length || !trimmed.premium ? ["## 環境の除去（自色の上位）", ...premium] : []),
+      ...(note ? [note] : []),
     ].join("\n");
+  };
   let packet = assemble();
-  while (packet.length > 3500 && premium.length) {
-    premium.pop();
-    premiumTrimmed = true;
-    packet = assemble();
-  }
-  while (packet.length > 3500 && side.length) {
-    side.pop();
-    sideTrimmed = true;
-    packet = assemble();
+  const trimStage = (canTrim: () => boolean, trimOne: () => void) => {
+    while (packet.length > LIMIT && canTrim()) {
+      trimOne();
+      packet = assemble();
+    }
+  };
+  trimStage(
+    () => premium.length > 0,
+    () => {
+      premium.pop();
+      trimmed.premium += 1;
+    },
+  );
+  trimStage(
+    () => side.length > 0,
+    () => {
+      side.pop();
+      trimmed.side += 1;
+    },
+  );
+  trimStage(
+    () => splash.length > 0,
+    () => {
+      splash.pop();
+      trimmed.splash += 1;
+    },
+  );
+  trimStage(
+    () => staples.length > 0,
+    () => {
+      staples.pop();
+      trimmed.staples += 1;
+    },
+  );
+  trimStage(
+    () => pickFlags.length > 0,
+    () => {
+      pickFlags.pop();
+      trimmed.pickFlags += 1;
+    },
+  );
+  trimStage(
+    () => !removalListShortened && pickHead.length > 2,
+    () => {
+      removalListShortened = true;
+    },
+  );
+  trimStage(
+    () => !rowsNoTags && rows.length > 0,
+    () => {
+      rowsNoTags = true;
+      for (let i = 0; i < rows.length; i++) rows[i] = rowLinesNoTags[i] ?? rows[i] ?? "";
+    },
+  );
+  trimStage(
+    () => rows.length > 0,
+    () => {
+      rows.pop();
+      trimmed.rows += 1;
+    },
+  );
+  trimStage(
+    () => deckLines.length > 0,
+    () => {
+      deckLines.pop();
+      trimmed.deck += 1;
+    },
+  );
+  if (packet.length > LIMIT) {
+    // 最終保証: 省略マーカー分を確保し、行単位で末尾から落とす。
+    // 1行自体が上限を超える場合は文字単位で切る。
+    const marker = "（文字数上限のため以下を省略）";
+    let body = packet;
+    while (body.length + 1 + marker.length > LIMIT) {
+      const idx = body.lastIndexOf("\n");
+      if (idx < 0) break;
+      body = body.slice(0, idx);
+    }
+    if (body.length + 1 + marker.length > LIMIT) {
+      body = body.slice(0, Math.max(0, LIMIT - marker.length - 1));
+    }
+    packet = body ? `${body}\n${marker}` : marker;
   }
   return packet;
 }

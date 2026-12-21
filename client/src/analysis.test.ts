@@ -1,4 +1,4 @@
-// analysis.ts の回帰テスト（Issue #3 / #6）。
+// analysis.ts の回帰テスト（Issue #3 / #5 / #6）。
 // 実行: bun test
 import { describe, expect, test } from "bun:test";
 import { analyze, analyzePicks, buildPacket } from "./analysis";
@@ -226,5 +226,61 @@ describe("analyze: 未照合カードがある場合の確率計算（#6）", ()
     expect(packet.length).toBeLessThanOrEqual(3500);
     expect(packet).toContain("パック内GIH1位 15/38");
     expect(packet).toContain("初手に2マナ生物がある確率 44.8%");
+  });
+});
+
+describe("buildPacket: 文字数上限の最終保証（#5）", () => {
+  test("上限に余裕があるケースでは省略が発生しない", () => {
+    const packet = buildPacket(analyze(SAMPLE_DECK, "2勝3敗", ""));
+    expect(packet.length).toBeLessThanOrEqual(3500);
+    expect(packet).not.toContain("省略");
+  });
+
+  test("上限に近いサンプルでは省略が明示され、核の情報は残る", () => {
+    // サンプル（ピック込み）は上限近く、従来も環境除去・サイドボード候補が
+    // 黙って削られていた。省略を明示しつつ集計とカード行は残ることを確認する。
+    const packet = buildPacket(analyze(SAMPLE_DECK, "2勝3敗", SAMPLE_PICKLOG));
+    expect(packet.length).toBeLessThanOrEqual(3500);
+    expect(packet).toContain("文字数上限のため省略");
+    expect(packet).toContain("パック内GIH1位 15/38");
+    expect(packet).toContain("自色内比較可能25");
+    expect(packet).toContain("Hologram Stalker");
+  });
+
+  test("補助情報が膨らんでも上限内に収まり、カード行と集計が残る", () => {
+    const a = analyze(SAMPLE_DECK, "2勝3敗", SAMPLE_PICKLOG);
+    a.premiumRemoval = [
+      {
+        color: "R",
+        items: Array.from({ length: 60 }, (_, i) => ({ name: `Premium Removal ${i}`, gih: 0.6 })),
+      },
+    ];
+    a.sideCandidates = Array.from({ length: 40 }, () => a.rows[0]!);
+    const packet = buildPacket(a);
+    expect(packet.length).toBeLessThanOrEqual(3500);
+    expect(packet).toContain("省略");
+    // 優先度の高い情報（カード行・ピック集計）は残る
+    expect(packet).toContain("パック内GIH1位 15/38");
+    expect(packet).toContain("Hologram Stalker");
+  });
+
+  test("削減対象を削り切っても超える入力では最終切り詰めで保証される", () => {
+    const a = analyze(SAMPLE_DECK, "2勝3敗", SAMPLE_PICKLOG);
+    // カード行・定番・デッキ使用節を大量に膨らませ、段階削減だけでは収まらない形にする
+    a.rows = Array.from({ length: 30 }, () => a.rows).flat();
+    a.staples = Array.from({ length: 30 }, () => a.staples).flat();
+    a.deckSection = Array.from({ length: 60 }, (_, i) => `デッキ使用の長い説明行 ${i} ${"あ".repeat(40)}`);
+    const packet = buildPacket(a);
+    expect(packet.length).toBeLessThanOrEqual(3500);
+    expect(packet).toContain("フラグ:");
+    expect(packet).toContain("省略");
+  });
+
+  test("1行自体が上限を超える入力でも上限内に収まる", () => {
+    const a = analyze(SAMPLE_DECK, "2勝3敗", SAMPLE_PICKLOG);
+    a.record = "勝".repeat(5000);
+    const packet = buildPacket(a);
+    expect(packet.length).toBeLessThanOrEqual(3500);
+    expect(packet.endsWith("（文字数上限のため以下を省略）")).toBe(true);
   });
 });
