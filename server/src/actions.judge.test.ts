@@ -136,12 +136,20 @@ function fakeDb() {
       }
       const jrow = judgments.get(`${gDraftId}:${gDeckIndex}`);
       const guardOk = !!jrow && jrow.generation === gGeneration && jrow.createdAt.getTime() === gCreatedAtMs;
-      if (!guardOk) return { rowsAffected: 0 };
+      // 実ドライバー（libsql）の ResultSet と同じ形で返す
+      const resultSet = (rowsAffected: number) => ({
+        columns: [] as string[],
+        columnTypes: [] as string[],
+        rows: [] as any[],
+        rowsAffected,
+        lastInsertRowid: undefined,
+      });
+      if (!guardOk) return resultSet(0);
       const existing = reviews.find((r) => r.draftId === draftId && r.deckIndex === deckIndex);
       const values = { draftId, deckIndex, reviewDate, record, deckText, judgment, pickReview, picklogText, pickFlags, deckSummary, diffSummary };
       if (existing) Object.assign(existing, values);
       else reviews.push({ id: nextReviewId++, createdAt: new Date(createdAtMs), ...values });
-      return { rowsAffected: 1 };
+      return resultSet(1);
     },
     insert: (table: unknown) => ({
       values: (v: any) => ({
@@ -559,6 +567,10 @@ describe("自動判定", () => {
     const rA = await judgeDraft(ctx, judgeArgs());
     expect(rB.ok).toBe(true);
     expect(rA.ok).toBe(true);
+    // Aの履歴保存は rowsAffected=0 で不成立と判定され、最新（B）を読み直して返す
+    expect(rA.cached).toBe(true);
+    expect(rA.reviewId).toBe(reviews[0]!.id);
+    expect(rB.reviewId).toBe(reviews[0]!.id);
     // Aは自分の古い判定を履歴へ書かず、Bの判定に揃う
     expect(rA.judgment).toBe(rB.judgment);
     expect(judgments.get(`${DRAFT_ID}:2`)!.generation).toBe(2);

@@ -808,7 +808,10 @@ async function syncReviewForJudgment(
       diff_summary = excluded.diff_summary
     WHERE ${guard}
   `);
-  if (!res || (res as { rowsAffected?: number }).rowsAffected === 0) return null;
+  // db.run() の戻り値は libsql の ResultSet で、rowsAffected に
+  // INSERT/UPDATE で影響を受けた行数が入る（型定義と実DBで確認済み）。
+  // 世代条件が不成立なら0件になり、その場合は書けていない。
+  if (res.rowsAffected === 0) return null;
   const [row] = await db
     .select({ id: schema.reviews.id })
     .from(schema.reviews)
