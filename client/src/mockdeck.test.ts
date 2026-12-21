@@ -7,6 +7,9 @@ import {
   createDeckAutosave,
   EMPTY_BASICS,
   mainTotal,
+  MAX_BASICS_PER_COLOR,
+  stepBasics,
+  type AutosaveStatus,
   type DeckSaveState,
   type PoolCard,
 } from "./mockdeck";
@@ -32,6 +35,24 @@ describe("モックデッキ構築", () => {
     const text = buildMockDeckText(pool, side, { W: 0, U: 0, B: 0, R: 9, G: 8 });
     expect(text).toContain("Deck\n1 Torbran, Thane of Red Fell\n2 Planetary Bombardment\n9 Mountain\n8 Forest");
     expect(text).toContain("\nSideboard\n1 Swamp");
+  });
+
+  test("同名2枚のうち1枚だけサイドへ移せる", () => {
+    // Planetary Bombardment は index 1 と 2 の2枚。1枚だけサイドへ移す。
+    const side = new Set([1]);
+    const text = buildMockDeckText(pool, side, EMPTY_BASICS);
+    expect(text).toContain("Deck\n1 Torbran, Thane of Red Fell\n1 Planetary Bombardment\n1 Swamp");
+    expect(text).toContain("\nSideboard\n1 Planetary Bombardment");
+    expect(mainTotal(pool, side, EMPTY_BASICS)).toBe(3);
+  });
+
+  test("基本地形ステッパーは各色40枚で止まり、0未満にもならない", () => {
+    expect(MAX_BASICS_PER_COLOR).toBe(40);
+    const atMax = { ...EMPTY_BASICS, R: 40 };
+    expect(stepBasics(atMax, "R", 1).R).toBe(40);
+    expect(stepBasics({ ...EMPTY_BASICS, R: 39 }, "R", 1).R).toBe(40);
+    expect(stepBasics(EMPTY_BASICS, "G", -1).G).toBe(0);
+    expect(stepBasics({ ...EMPTY_BASICS, G: 1 }, "G", -1).G).toBe(0);
   });
 
   test("40枚未満では判定できない。40枚で判定できる", () => {
@@ -110,5 +131,90 @@ describe("構築状態の自動保存", () => {
     await flushing;
     await autosave.flush();
     expect(saved.map((s) => s.sideIndexes)).toEqual([[1], [1, 2]]);
+  });
+
+  test("保存失敗は flush で検知でき、失敗した最新状態を再試行で保存できる", async () => {
+    const saved: DeckSaveState[] = [];
+    const statuses: AutosaveStatus[] = [];
+    let failNext = true;
+    const autosave = createDeckAutosave(
+      async (s) => {
+        if (failNext) {
+          failNext = false;
+          throw new Error("save failed");
+        }
+        saved.push(s);
+      },
+      10,
+      (st) => statuses.push(st),
+    );
+    autosave.markReady("draft-a");
+    autosave.schedule({ draftId: "draft-a", sideIndexes: [2], basics: { ...EMPTY_BASICS, R: 9 } });
+    await expect(autosave.flush()).rejects.toThrow("save failed");
+    expect(autosave.hasUnsaved()).toBe(true);
+    expect(statuses.map((s) => s.kind)).toEqual(["failed"]);
+    expect(saved.length).toBe(0);
+
+    await autosave.retry();
+    expect(saved.length).toBe(1);
+    expect(saved[0]!.sideIndexes).toEqual([2]);
+    expect(autosave.hasUnsaved()).toBe(false);
+    expect(statuses.map((s) => s.kind)).toEqual(["failed", "saved"]);
+  });
+
+  test("タイマー保存の失敗後、次の変更で新しい状態が保存され失敗が解消する", async () => {
+    const saved: DeckSaveState[] = [];
+    let failing = true;
+    const autosave = createDeckAutosave(async (s) => {
+      if (failing) throw new Error("down");
+      saved.push(s);
+    }, 10);
+    autosave.markReady("draft-a");
+    autosave.schedule({ draftId: "draft-a", sideIndexes: [1], basics: EMPTY_BASICS });
+    await sleep(30); // タイマーで保存を試みて失敗する
+    expect(autosave.hasUnsaved()).toBe(true);
+    failing = false;
+    autosave.schedule({ draftId: "draft-a", sideIndexes: [1, 3], basics: EMPTY_BASICS });
+    await autosave.flush(); // 新しい状態の成功で失敗が解消し、reject しない
+    expect(saved.map((s) => s.sideIndexes)).toEqual([[1, 3]]);
+    expect(autosave.hasUnsaved()).toBe(false);
+  });
+
+  test("dispose でも保存失敗が検知できる", async () => {
+    const autosave = createDeckAutosave(async () => {
+      throw new Error("down");
+    }, 10);
+    autosave.markReady("draft-a");
+    autosave.schedule({ draftId: "draft-a", sideIndexes: [0], basics: EMPTY_BASICS });
+    await expect(autosave.dispose()).rejects.toThrow("down");
+    expect(autosave.hasUnsaved()).toBe(true);
+  });
+
+  test("取得エラー後は復元済みドラフトの自動保存だけが再開する", async () => {
+    const saved: DeckSaveState[] = [];
+    const autosave = createDeckAutosave(async (s) => {
+      saved.push(s);
+    }, 10);
+    // 未ロード状態: 再開しても保存されない
+    autosave.resumeAfterFetchError();
+    autosave.schedule({ draftId: "draft-a", sideIndexes: [1], basics: EMPTY_BASICS });
+    await sleep(20);
+    expect(saved.length).toBe(0);
+
+    // 復元済みドラフト表示中: 読み込み開始で止め、取得エラーで再開する
+    autosave.markReady("draft-a");
+    await autosave.suspendForFetch();
+    autosave.resumeAfterFetchError();
+    autosave.schedule({ draftId: "draft-a", sideIndexes: [2], basics: EMPTY_BASICS });
+    await autosave.flush();
+    expect(saved.map((s) => s.sideIndexes)).toEqual([[2]]);
+
+    // 対象が別ドラフトへ切り替わっていたら再開しない
+    await autosave.suspendForFetch();
+    autosave.setActiveDraft("draft-b");
+    autosave.resumeAfterFetchError();
+    autosave.schedule({ draftId: "draft-b", sideIndexes: [3], basics: EMPTY_BASICS });
+    await sleep(20);
+    expect(saved.length).toBe(1);
   });
 });

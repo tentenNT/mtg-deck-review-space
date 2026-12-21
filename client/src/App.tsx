@@ -28,6 +28,8 @@ import {
   createDeckAutosave,
   EMPTY_BASICS,
   mainTotal,
+  MAX_BASICS_PER_COLOR,
+  stepBasics,
   type Basics,
   type PoolCard,
 } from "./mockdeck";
@@ -135,77 +137,132 @@ function MockTab({ onSaved }: { onSaved: () => void }) {
     cached: boolean;
   } | null>(null);
   const [judgeError, setJudgeError] = useState("");
+  // 保存失敗の表示（失敗した最新状態は自動保存側が保持し、再試行できる）。
+  const [saveError, setSaveError] = useState("");
+  // 復元に失敗した取得結果。再試行で復元からやり直すために保持する。
+  const [pendingRestore, setPendingRestore] = useState<ApiResponse<
+    typeof api,
+    "fetchMockDraft"
+  > | null>(null);
+  const [restoreError, setRestoreError] = useState("");
+  const [restoring, setRestoring] = useState(false);
   const judgeGuardRef = useRef(createLatestRequestGuard());
   // 構築状態の自動保存。タブ切り替え（アンマウント）や別ドラフト読み込みで
   // 保存待ちの変更を失わないよう、flush を明示的に呼ぶ。
-  const autosaveRef = useRef(createDeckAutosave((s) => api.saveMockDeck(s), 600));
+  // 保存失敗は表示し、再試行の導線を出す（無言で消えたことにしない）。
+  const autosaveRef = useRef(
+    createDeckAutosave((s) => api.saveMockDeck(s), 600, (status) => {
+      if (status.kind === "failed") {
+        setSaveError(
+          `構築状態の保存に失敗しました: ${status.error instanceof Error ? status.error.message : String(status.error)}。変更は保持されています。再試行してください。`,
+        );
+      } else {
+        setSaveError("");
+      }
+    }),
+  );
 
   useEffect(() => {
     const autosave = autosaveRef.current;
     const onBeforeUnload = () => {
-      void autosave.flush();
+      void autosave.flush().catch(() => {});
     };
     window.addEventListener("beforeunload", onBeforeUnload);
     return () => {
       window.removeEventListener("beforeunload", onBeforeUnload);
-      void autosave.dispose();
+      void autosave.dispose().catch(() => {});
     };
   }, []);
 
-  const fetchMock = useMutation({
-    mutationFn: () => api.fetchMockDraft({ url: url.trim() }),
-    onMutate: async () => {
-      // 読み込み開始時に自動保存を止め、保存待ち分は現在のドラフトへ保存する。
-      autosaveRef.current.setEnabled(false);
-      await autosaveRef.current.flush();
-    },
-    onSuccess: async (r) => {
-      if (!r.ok) {
-        setError(r.error);
-        setNotice("");
-        if (loaded) autosaveRef.current.setEnabled(true);
-        return;
-      }
-      setError("");
+  // 取得したプールを画面へ反映する前に、保存済みの構築状態を復元する。
+  // 復元に失敗したら初期状態へ戻して保存を有効化せず、失敗を通知して
+  // 再試行できるようにする（保存済み構築を無言で空に上書きしないため）。
+  const applyFetched = async (r: ApiResponse<typeof api, "fetchMockDraft">) => {
+    setRestoring(true);
+    try {
+      const saved = await api.getMockDeck({ draftId: r.draftId });
       setDraftId(r.draftId);
       setPool(r.pool);
       setPicklogText(r.picklogText);
+      setSide(new Set(saved.sideIndexes));
+      setBasics(saved.basics);
       setJudgeResult(null);
       setJudgeError("");
       judgeGuardRef.current.begin();
-      let restoredSide = new Set<number>();
-      let restoredBasics = EMPTY_BASICS;
-      try {
-        const saved = await api.getMockDeck({ draftId: r.draftId });
-        restoredSide = new Set(saved.sideIndexes);
-        restoredBasics = saved.basics;
-      } catch {
-        restoredSide = new Set();
-        restoredBasics = EMPTY_BASICS;
-      }
-      setSide(restoredSide);
-      setBasics(restoredBasics);
-      // 復元が終わってから保存対象を切り替え、有効化する。
-      autosaveRef.current.setActiveDraft(r.draftId);
-      autosaveRef.current.setEnabled(true);
+      // 復元が成功してから保存対象を切り替え、有効化する。
+      autosaveRef.current.markReady(r.draftId);
       setLoaded(true);
+      setPendingRestore(null);
+      setRestoreError("");
       setNotice(
         (r.cached
           ? "キャッシュから読み込みました（17Landsへ再取得していません）。"
           : "17Landsから取得しました（次回からはキャッシュを使います）。") +
           ` ${r.expansion}、${r.pickCount}ピック。カード画像をクリックするとメイン／サイドが切り替わります。`,
       );
+    } catch (e) {
+      setNotice("");
+      setPendingRestore(r);
+      setRestoreError(
+        `保存済みの構築状態を読み込めませんでした: ${e instanceof Error ? e.message : String(e)}。保存済みの構築を上書きしないよう、自動保存は止めたままです。再試行してください。`,
+      );
+      // 表示中のドラフトが復元済みのままなら、その自動保存だけ再開する。
+      autosaveRef.current.resumeAfterFetchError();
+    } finally {
+      setRestoring(false);
+    }
+  };
+
+  const fetchMock = useMutation({
+    mutationFn: () => api.fetchMockDraft({ url: url.trim() }),
+    onMutate: async () => {
+      // 読み込み開始時に自動保存を止め、保存待ち分は現在のドラフトへ保存する。
+      // 保存に失敗しても読み込み自体は止めない（失敗は表示し、状態は保持される）。
+      judgeGuardRef.current.begin();
+      try {
+        await autosaveRef.current.suspendForFetch();
+      } catch {
+        // 失敗表示は自動保存の状態通知で行われる
+      }
+    },
+    onSuccess: async (r) => {
+      if (!r.ok) {
+        setError(r.error);
+        setNotice("");
+        autosaveRef.current.resumeAfterFetchError();
+        return;
+      }
+      setError("");
+      await applyFetched(r);
     },
     onError: (e) => {
       setNotice("");
       setError(
         `取得できませんでした: ${e instanceof Error ? e.message : String(e)}。時間を置いて再試行してください。`,
       );
+      // 取得エラー時も、表示中の復元済みドラフトの自動保存を再開する。
+      autosaveRef.current.resumeAfterFetchError();
     },
   });
 
+  const retryRestore = () => {
+    if (!pendingRestore || restoring) return;
+    void applyFetched(pendingRestore);
+  };
+
+  const retrySave = () => {
+    void autosaveRef.current.retry().catch(() => {
+      // 失敗表示は自動保存の状態通知で行われる
+    });
+  };
+
   // 構築状態の変更を画面へ反映し、自動保存へ渡す。
+  // デッキが変わったら進行中の判定を無効化し、古い判定結果も消す
+  // （変更前のデッキに対する判定が「履歴に保存しました」として残らないため）。
   const commitDeck = (nextSide: Set<number>, nextBasics: Basics) => {
+    judgeGuardRef.current.begin();
+    setJudgeResult(null);
+    setJudgeError("");
     setSide(nextSide);
     setBasics(nextBasics);
     autosaveRef.current.schedule({
@@ -268,8 +325,6 @@ function MockTab({ onSaved }: { onSaved: () => void }) {
     if (next.has(index)) next.delete(index);
     else next.add(index);
     commitDeck(next, basics);
-    setJudgeResult(null);
-    setJudgeError("");
   };
 
   const sortedPool = useMemo(
@@ -326,11 +381,11 @@ function MockTab({ onSaved }: { onSaved: () => void }) {
         />
         <button
           type="button"
-          disabled={fetchMock.isPending || url.trim() === ""}
+          disabled={fetchMock.isPending || restoring || url.trim() === ""}
           onClick={() => fetchMock.mutate()}
           className="min-h-11 rounded-[var(--radius)] bg-[var(--accent)] px-4 text-sm font-bold text-[var(--on-accent)] disabled:opacity-50"
         >
-          {fetchMock.isPending ? "取得中…" : "プールを取得"}
+          {fetchMock.isPending || restoring ? "取得中…" : "プールを取得"}
         </button>
       </div>
       {notice && (
@@ -342,6 +397,35 @@ function MockTab({ onSaved }: { onSaved: () => void }) {
         <p role="alert" className="mt-2 rounded-[var(--radius)] border border-[var(--danger)] px-3 py-2 text-sm text-[var(--danger)]">
           {error}
         </p>
+      )}
+      {restoreError && (
+        <div className="mt-2">
+          <p role="alert" className="rounded-[var(--radius)] border border-[var(--danger)] px-3 py-2 text-sm text-[var(--danger)]">
+            {restoreError}
+          </p>
+          <button
+            type="button"
+            disabled={restoring}
+            onClick={retryRestore}
+            className="mt-2 min-h-11 rounded-[var(--radius)] border border-[var(--accent)] px-4 py-2 text-sm font-bold text-[var(--accent)] disabled:opacity-50"
+          >
+            {restoring ? "読み込み中…" : "構築状態の読み込みを再試行"}
+          </button>
+        </div>
+      )}
+      {saveError && (
+        <div className="mt-2">
+          <p role="alert" className="rounded-[var(--radius)] border border-[var(--danger)] px-3 py-2 text-sm text-[var(--danger)]">
+            {saveError}
+          </p>
+          <button
+            type="button"
+            onClick={retrySave}
+            className="mt-2 min-h-11 rounded-[var(--radius)] border border-[var(--accent)] px-4 py-2 text-sm font-bold text-[var(--accent)]"
+          >
+            保存を再試行
+          </button>
+        </div>
       )}
 
       {loaded && analysis && (
@@ -383,7 +467,7 @@ function MockTab({ onSaved }: { onSaved: () => void }) {
                     type="button"
                     aria-label={`${BASIC_JA[BASIC_NAMES[color]]}を減らす`}
                     disabled={basics[color] <= 0}
-                    onClick={() => commitDeck(side, { ...basics, [color]: Math.max(0, basics[color] - 1) })}
+                    onClick={() => commitDeck(side, stepBasics(basics, color, -1))}
                     className="min-h-9 min-w-9 rounded border border-[var(--border)] text-sm disabled:opacity-40"
                   >
                     −
@@ -391,8 +475,9 @@ function MockTab({ onSaved }: { onSaved: () => void }) {
                   <button
                     type="button"
                     aria-label={`${BASIC_JA[BASIC_NAMES[color]]}を増やす`}
-                    onClick={() => commitDeck(side, { ...basics, [color]: basics[color] + 1 })}
-                    className="min-h-9 min-w-9 rounded border border-[var(--border)] text-sm"
+                    disabled={basics[color] >= MAX_BASICS_PER_COLOR}
+                    onClick={() => commitDeck(side, stepBasics(basics, color, 1))}
+                    className="min-h-9 min-w-9 rounded border border-[var(--border)] text-sm disabled:opacity-40"
                   >
                     ＋
                   </button>

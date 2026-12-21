@@ -1,7 +1,7 @@
 // analysis.ts の回帰テスト（Issue #3 / #5 / #6）。
 // 実行: bun test
 import { describe, expect, test } from "bun:test";
-import { analyze, analyzePicks, buildPacket, createLatestRequestGuard } from "./analysis";
+import { analyze, analyzePicks, buildPacket, createLatestRequestGuard, dispName, jaName } from "./analysis";
 
 const SAMPLE_PICKLOG = `P1P1 取: Munitions Enthusiast
 流: Sela, Tal Shiar Paradox、Conquest Mission、Organic Avulsion Unit、Combadge、Shuttle Ace、Humpback Whales、Obsidian Order Operative、Stray from History、Planetary Bombardment、Reckless Impulse、Astute Terraformer、I'm a Doctor, Not a . . .、Risa
@@ -354,6 +354,25 @@ describe("判定リクエストの最新性ガード", () => {
     expect(screen.error).toBe("Cの失敗");
   });
 
+  test("デッキ変更（commitDeck相当のbegin＋結果クリア）後は変更前の判定が表示されない", () => {
+    // App.tsx の commitDeck と同じ反映判定を再現する:
+    // 変更時にガードを進めて判定結果を消し、遅れて完了した旧判定は捨てる。
+    const { guard, screen, applySuccess } = makeScreen();
+    const seqOld = guard.begin(); // 変更前のデッキで判定開始
+    applySuccess(seqOld, "変更前の判定");
+    expect(screen.judgment).toBe("変更前の判定");
+    guard.begin(); // カードトグル／基本地形ステッパーでデッキ変更
+    screen.judgment = "";
+    screen.error = "";
+    applySuccess(seqOld, "変更前の判定（遅延完了）");
+    expect(screen.judgment).toBe("");
+    // 判定中に変更した場合も、旧判定の完了は反映されない
+    const seqInFlight = guard.begin();
+    guard.begin(); // 判定中のデッキ変更
+    applySuccess(seqInFlight, "変更前の判定");
+    expect(screen.judgment).toBe("");
+  });
+
   test("別ドラフト取得（invalidate）後は前の判定が完了しても反映されない", () => {
     const { guard, screen, applySuccess, applyError } = makeScreen();
     const seqOld = guard.begin(); // 前のドラフトの判定開始
@@ -365,5 +384,19 @@ describe("判定リクエストの最新性ガード", () => {
     const seqNew = guard.begin(); // 新しいドラフトの判定
     applySuccess(seqNew, "新しいドラフトの判定");
     expect(screen.judgment).toBe("新しいドラフトの判定");
+  });
+});
+
+describe("日本語名の正規化引き当て", () => {
+  test("省略記号の表記ゆれでも日本語名が出る", () => {
+    // 事前計算データ側のキーは "Set Phasers to . . ." 形式
+    expect(jaName("Set Phasers to . . .")).toBe("フェイザーを構えて......");
+    expect(jaName("Set Phasers to...")).toBe("フェイザーを構えて......");
+    expect(jaName("Set Phasers to…")).toBe("フェイザーを構えて......");
+    expect(dispName("Set Phasers to...")).toContain("フェイザーを構えて......");
+  });
+
+  test("照合できない名前はそのまま返す", () => {
+    expect(jaName("No Such Card")).toBe("No Such Card");
   });
 });

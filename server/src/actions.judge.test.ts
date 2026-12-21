@@ -2,7 +2,7 @@
 // フェイクDBは、judgments の主張（state遷移）と reviews の部分一意インデックス
 // （draft_id <> '' のときだけ (draft_id, deck_index) が一意）の意味まで再現する。
 import { describe, test, expect, beforeEach } from "bun:test";
-import { Actions, packetHashOf } from "./actions";
+import { Actions, mainCardCount, packetHashOf } from "./actions";
 import * as schema from "./schema";
 
 const DRAFT_ID = "0123456789abcdef0123456789abcdef";
@@ -279,7 +279,8 @@ function judgeArgs(overrides: Record<string, unknown> = {}) {
     draftId: DRAFT_ID,
     deckIndex: 2,
     packet: "判定パケット本文",
-    deckText: "Deck\n1 Card A\n",
+    // サーバー側の40枚下限チェックを通る、妥当な枚数のデッキにする
+    deckText: "Deck\n40 Card A\n",
     record: "6勝3敗",
     picklogText: "P1P1 取: Card A\n",
     pickFlags: "",
@@ -303,6 +304,22 @@ describe("自動判定", () => {
     inferenceSameText = false;
     onJudgmentCompleted = null;
     onJudgmentRead = null;
+  });
+
+  test("40枚未満のデッキはサーバー側で拒否し、生成も保存もしない", async () => {
+    const r = await judgeDraft(ctx, judgeArgs({ deckText: "Deck\n39 Card A\n" }));
+    expect(r.ok).toBe(false);
+    expect(r.error).toContain("40枚未満");
+    expect(r.error).toContain("39枚");
+    expect(inferenceCalls).toBe(0);
+    expect(judgments.size).toBe(0);
+    expect(reviews.length).toBe(0);
+  });
+
+  test("メイン枚数はサイドボードを数えない", () => {
+    expect(mainCardCount("Deck\n23 Card A\n17 Mountain\n\nSideboard\n15 Card B\n")).toBe(40);
+    expect(mainCardCount("Deck\n39 Card A\n\nSideboard\n1 Card B\n")).toBe(39);
+    expect(mainCardCount("Deck\n")).toBe(0);
   });
 
   test("初回は生成して履歴へ自動保存する", async () => {
@@ -461,11 +478,11 @@ describe("自動判定", () => {
   });
 
   test("再生成時は履歴の戦績・デッキ本文も新しい内容へ更新される", async () => {
-    await judgeDraft(ctx, judgeArgs({ packet: "旧パケット", record: "2勝1敗", deckText: "Deck\n1 Old Card\n" }));
-    await judgeDraft(ctx, judgeArgs({ packet: "新パケット", record: "6勝3敗", deckText: "Deck\n1 New Card\n" }));
+    await judgeDraft(ctx, judgeArgs({ packet: "旧パケット", record: "2勝1敗", deckText: "Deck\n40 Old Card\n" }));
+    await judgeDraft(ctx, judgeArgs({ packet: "新パケット", record: "6勝3敗", deckText: "Deck\n40 New Card\n" }));
     expect(reviews.length).toBe(1);
     expect(reviews[0]!.record).toBe("6勝3敗");
-    expect(reviews[0]!.deckText).toBe("Deck\n1 New Card\n");
+    expect(reviews[0]!.deckText).toBe("Deck\n40 New Card\n");
   });
 
   test("別ワーカーの同時forceでも推論は1回だけ", async () => {

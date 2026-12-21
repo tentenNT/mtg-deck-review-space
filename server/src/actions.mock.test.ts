@@ -53,16 +53,75 @@ describe("モックドラフト変換", () => {
           ];
       return { ok: true, json: async () => ({ data, has_more: false }) };
     }) as unknown as typeof fetch;
-    const images = await fetchScryfallImages("TRK", fakeFetch);
+    const { images, complete } = await fetchScryfallImages("TRK", fakeFetch);
     expect(images.get("Torbran, Thane of Red Fell")).toBe("https://example/ja.webp");
     expect(images.get("Moopsy")).toBe("https://example/moopsy-en.webp");
+    expect(complete).toBe(true);
   });
 
-  test("Scryfall取得に失敗しても空の対応表で続行する", async () => {
+  test("Scryfall取得に失敗しても空の対応表で続行し、不完全として伝える", async () => {
     const failingFetch = (async () => {
       throw new Error("network");
     }) as unknown as typeof fetch;
-    const images = await fetchScryfallImages("TRK", failingFetch);
+    const { images, complete } = await fetchScryfallImages("TRK", failingFetch);
     expect(images.size).toBe(0);
+    expect(complete).toBe(false);
+  });
+
+  test("日本語版取得が例外でも英語版取得は止まらない", async () => {
+    const fakeFetch = (async (url: string) => {
+      const isJa = decodeURIComponent(url).includes("lang:ja");
+      if (isJa) throw new Error("ja network down");
+      return {
+        ok: true,
+        json: async () => ({
+          data: [{ name: "Card A", image_uris: { normal: "https://example/en-a.webp" } }],
+          has_more: false,
+        }),
+      };
+    }) as unknown as typeof fetch;
+    const { images, complete } = await fetchScryfallImages("TRK", fakeFetch);
+    expect(images.get("Card A")).toBe("https://example/en-a.webp");
+    expect(complete).toBe(false);
+  });
+
+  test("HTTPエラーや次ページ欠落は不完全として伝える", async () => {
+    const http500 = (async () => ({ ok: false, status: 500, json: async () => ({}) })) as unknown as typeof fetch;
+    expect((await fetchScryfallImages("TRK", http500)).complete).toBe(false);
+    const noNextPage = (async () => ({
+      ok: true,
+      json: async () => ({ data: [], has_more: true }),
+    })) as unknown as typeof fetch;
+    expect((await fetchScryfallImages("TRK", noNextPage)).complete).toBe(false);
+  });
+
+  test("両面カードは card_faces 側の画像を読む", async () => {
+    const fakeFetch = (async () => ({
+      ok: true,
+      json: async () => ({
+        data: [
+          {
+            name: "Front Face // Back Face",
+            layout: "transform",
+            card_faces: [
+              { name: "Front Face", image_uris: { normal: "https://example/front.webp" } },
+              { name: "Back Face", image_uris: { normal: "https://example/back.webp" } },
+            ],
+          },
+        ],
+        has_more: false,
+      }),
+    })) as unknown as typeof fetch;
+    const { images } = await fetchScryfallImages("TRK", fakeFetch);
+    expect(images.get("Front Face // Back Face")).toBe("https://example/front.webp");
+    expect(images.get("Front Face")).toBe("https://example/front.webp");
+    expect(images.get("Back Face")).toBe("https://example/back.webp");
+  });
+
+  test("画像取得の完全性がバンドルへ記録される", () => {
+    const bundle = mockBundleFromJson(mockJson, new Map(), true);
+    expect(bundle!.kind).toBe("mock");
+    expect(bundle!.imagesComplete).toBe(true);
+    expect(mockBundleFromJson(mockJson, new Map())!.imagesComplete).toBe(false);
   });
 });
