@@ -194,8 +194,9 @@ describe("analyzePicks: 比較対象がないピックを数えない（#3）", 
     expect(pk.comparable).toBe(38);
     expect(pk.packTop).toBe(15);
     expect(pk.inColorComparable).toBe(25);
-    expect(pk.inColorTop).toBe(13);
-    expect(pk.flags.length).toBe(6);
+    // 自色内1位は最終アーキタイプ（RG）のGIHで数える（Issue #16）。
+    expect(pk.inColorTop).toBe(9);
+    expect(pk.flags.length).toBe(7);
   });
 
   test("自色除去の提示場面が分母として数えられる", () => {
@@ -219,12 +220,13 @@ describe("analyzePicks: 比較対象がないピックを数えない（#3）", 
 
   test("サンプルドらフトでは除去の提示自体が少ないことが数値で出る", () => {
     const pk = analyzePicks(SAMPLE_PICKLOG, "RG", true);
-    expect(pk.removalOfferScenes).toBe(3);
+    // RG GIH基準ではP3P4のSpatial Anomalyも自色除去の提示に数えられる。
+    expect(pk.removalOfferScenes).toBe(4);
     expect(pk.removalTakenScenes).toBe(1);
-    expect(pk.passedOwnRemovalScenes).toBe(3);
-    expect(pk.passedOwnRemoval.map((x) => x.label)).toEqual(["P1P1", "P2P1", "P2P4"]);
+    expect(pk.passedOwnRemovalScenes).toBe(4);
+    expect(pk.passedOwnRemoval.map((x) => x.label)).toEqual(["P1P1", "P2P1", "P2P4", "P3P4"]);
     const packet = buildPacket(analyze(SAMPLE_DECK, "2勝3敗", SAMPLE_PICKLOG));
-    expect(packet).toContain("提示 3場面（取った1・流した3）");
+    expect(packet).toContain("提示 4場面（取った1・流した4）");
   });
 });
 
@@ -253,8 +255,73 @@ describe("analyze: 未照合カードがある場合の確率計算（#6）", ()
   test("サンプルの判定パケットは3,500文字以内で新しい集計表記を含む", () => {
     const packet = buildPacket(analyze(SAMPLE_DECK, "2勝3敗", SAMPLE_PICKLOG));
     expect(packet.length).toBeLessThanOrEqual(3500);
-    expect(packet).toContain("パック内GIH1位 15/38");
+    expect(packet).toContain("パック内全体GIH1位 15/38");
     expect(packet).toContain("初手に2マナ生物がある確率 44.8%");
+  });
+});
+
+describe("analyze: マナ源とアーキタイプGIH（#15・#16）", () => {
+  test("基本土地でない土地はproduced_manaでマナ源に数えられる（#15）", () => {
+    const a = analyze(
+      [
+        "Deck",
+        "1 Cetacean Ops",
+        "1 Earth, Sector 001",
+        "8 Island",
+        "8 Forest",
+      ].join("\n"),
+      "",
+      "",
+    );
+    expect(a.lands).toBe(17);
+    expect(a.manaSources.U).toBe(9);
+    expect(a.manaSources.G).toBe(9);
+    expect(a.manaPips.U).toBeGreaterThan(0);
+    const packet = buildPacket(a);
+    expect(packet).toContain("マナ源（土地のproduced_mana込み）");
+    expect(packet).toContain("U源9");
+    expect(packet).toContain("G源9");
+  });
+
+  test("スプラッシュ色の源が少ない場合はフラグが立つ（#15）", () => {
+    const a = analyze(
+      ["Deck", "1 Planetary Bombardment", "1 Common Goal", "1 Earth, Sector 001", "9 Mountain", "8 Forest"].join("\n"),
+      "",
+      "",
+    );
+    // Earth, Sector 001はU/G源。青呪文は無いためスプラッシュ不足にはならない。
+    expect(a.flags.some((f) => f.startsWith("スプラッシュ源不足"))).toBe(false);
+    const b = analyze(
+      ["Deck", "1 Cetacean Ops", "1 Planetary Bombardment", "9 Mountain", "8 Forest"].join("\n"),
+      "",
+      "",
+    );
+    expect(b.flags.some((f) => f.startsWith("マナ源なし: U"))).toBe(true);
+  });
+
+  test("平均GIHとカード順は最終アーキタイプのGIHを主にする（#16）", () => {
+    const a = analyze(SAMPLE_DECK, "2勝3敗", SAMPLE_PICKLOG);
+    expect(a.pair).toBe("RG");
+    expect(Math.round(a.avgArchGih * 1000) / 10).toBe(56.7);
+    expect(Math.round(a.avgGih * 1000) / 10).toBe(57);
+    expect(a.archGihCards).toBe(23);
+    // RG GIH昇順: Starfleet Security（RG 52.0）が先頭になる。
+    expect(a.rows[0]?.name).toBe("Starfleet Security");
+    const packet = buildPacket(a);
+    expect(packet).toContain("平均GIH（RG） 56.7%");
+    expect(packet).toContain("カード（RGGIH昇順）");
+  });
+
+  test("自色内1位は全体GIHではなくアーキタイプGIHで判定する（#16）", () => {
+    // Stable Wormhole: 全体47.3 / RG 49.3。Test of Identity: 全体53.6 / RG 48.7。
+    // 全体GIHでは流した側が上だが、RG GIHでは取った側が上になる。
+    const pk = analyzePicks(
+      ["P1P1 取: Stable Wormhole", "流: Test of Identity"].join("\n"),
+      "RG",
+      false,
+    );
+    expect(pk.packTop).toBe(0);
+    expect(pk.inColorTop).toBe(1);
   });
 });
 
@@ -271,7 +338,7 @@ describe("buildPacket: 文字数上限の最終保証（#5）", () => {
     const packet = buildPacket(analyze(SAMPLE_DECK, "2勝3敗", SAMPLE_PICKLOG));
     expect(packet.length).toBeLessThanOrEqual(3500);
     expect(packet).toContain("文字数上限のため省略");
-    expect(packet).toContain("パック内GIH1位 15/38");
+    expect(packet).toContain("パック内全体GIH1位 15/38");
     expect(packet).toContain("自色内比較可能25");
     expect(packet).toContain("Hologram Stalker");
   });
@@ -289,7 +356,7 @@ describe("buildPacket: 文字数上限の最終保証（#5）", () => {
     expect(packet.length).toBeLessThanOrEqual(3500);
     expect(packet).toContain("省略");
     // 優先度の高い情報（カード行・ピック集計）は残る
-    expect(packet).toContain("パック内GIH1位 15/38");
+    expect(packet).toContain("パック内全体GIH1位 15/38");
     expect(packet).toContain("Hologram Stalker");
   });
 

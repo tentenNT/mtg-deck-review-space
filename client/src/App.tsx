@@ -438,8 +438,15 @@ function MockTab({ onSaved }: { onSaved: () => void }) {
               {total < 40 ? `／あと${40 - total}枚で判定できます` : ""}
             </p>
             <p className="mt-1">
-              色 {analysis.pair || "未確定"}／平均GIH {fmt1(analysis.avgGih * 100)}%／除去{" "}
+              色 {analysis.pair || "未確定"}／{analysis.pair}平均GIH {fmt1(analysis.avgArchGih * 100)}%／除去{" "}
               {analysis.removal}枚／2マナ生物 {analysis.twoDrop}枚
+            </p>
+            <p className="mt-1">
+              マナ源:{" "}
+              {["W", "U", "B", "R", "G", "C"]
+                .filter((c) => (analysis.manaSources[c] ?? 0) > 0 || (analysis.manaPips[c] ?? 0) > 0)
+                .map((c) => `${c}源${analysis.manaSources[c] ?? 0}/ピップ${fmt1(analysis.manaPips[c] ?? 0)}`)
+                .join(" ") || "なし"}
             </p>
             <p className="mt-1">
               カーブ: {analysis.curve.map(([cmc, n]) => `${cmc}:${n}`).join(" ")}
@@ -1109,11 +1116,11 @@ function PickSection({ analysis: a }: { analysis: Analysis }) {
       ) : (
         <div className="mt-2">
           <p className="text-sm">
-            パック内GIH1位{" "}
+            パック内全体GIH1位{" "}
             <span className="font-mono font-bold">
               {pk.packTop}/{pk.comparable}回
             </span>
-            ・自色（{a.pair || "色不明"}）内1位{" "}
+            ・自色（{a.pair || "色不明"}）内{a.pair}GIH1位{" "}
             <span className="font-mono font-bold">
               {pk.inColorTop}/{pk.inColorComparable}回
             </span>
@@ -1162,7 +1169,7 @@ function PickSection({ analysis: a }: { analysis: Analysis }) {
           )}
 
           <h3 className="mt-4 text-sm font-bold">
-            流した自色除去（環境平均GIH{fmt1(FORMAT_MEAN_GIH * 100)}%以上）
+            流した自色除去（{a.pair}GIHが環境平均{fmt1(FORMAT_MEAN_GIH * 100)}%以上）
           </h3>
           <p className="mt-1 text-sm text-[var(--dim)]">
             提示 {pk.removalOfferScenes}場面（取った{pk.removalTakenScenes}・流した{pk.passedOwnRemovalScenes}）
@@ -1174,7 +1181,7 @@ function PickSection({ analysis: a }: { analysis: Analysis }) {
                   <span className="font-mono text-[var(--dim)]">{x.label}</span>{" "}
                   <span className="font-medium">{jaName(x.name)}</span>
                   <span className="text-xs text-[var(--dim)]">({x.name})</span>{" "}
-                  <span className="font-mono">GIH{fmt1(x.gih * 100)}</span>
+                  <span className="font-mono">{a.pair}GIH{fmt1(x.gih * 100)}</span>
                   <span className="text-[var(--dim)]"> ← 取 {jaName(x.taken)}</span>
                 </li>
               ))}
@@ -1221,6 +1228,16 @@ export function AnalysisView({ analysis: a }: { analysis: Analysis }) {
         {DATASET} カタログ{CATALOG}
         {a.archetypeWr !== undefined && ` / ${a.pair}勝率${fmt1(a.archetypeWr * 100)}%`}
         {t && ` / トロフィー${t.n}デッキ中央値と比較`}
+      </p>
+      <p className="mt-1 text-sm">
+        マナ源（土地のproduced_mana込み）:{" "}
+        {["W", "U", "B", "R", "G", "C"]
+          .filter((c) => (a.manaSources[c] ?? 0) > 0 || (a.manaPips[c] ?? 0) > 0)
+          .map((c) => `${c}源${a.manaSources[c] ?? 0}/ピップ${fmt1(a.manaPips[c] ?? 0)}`)
+          .join(" ") || "なし"}
+        <span className="ml-2 text-xs text-[var(--dim)]">
+          全体GIH平均 {fmt1(a.avgGih * 100)}%（{a.pair}GIH採用 {a.archGihCards}/{a.archGihTotal}枚）
+        </span>
       </p>
 
       {a.missing.length > 0 && (
@@ -1277,9 +1294,9 @@ export function AnalysisView({ analysis: a }: { analysis: Analysis }) {
           <MetricRow label="回避能力" value={a.evasion} median={t?.evasion} />
           <MetricRow label="パワー3以上の序盤生物" value={a.earlyPowerGe3} median={t?.early_power_ge3} />
           <MetricRow
-            label="平均GIH"
-            value={Math.round(a.avgGih * 1000) / 10}
-            median={t ? Math.round(t.avg_gih * 1000) / 10 : undefined}
+            label={`平均GIH（${a.pair}）`}
+            value={Math.round(a.avgArchGih * 1000) / 10}
+            median={t ? Math.round((t.avg_arch_gih ?? t.avg_gih) * 1000) / 10 : undefined}
             suffix="%"
           />
         </tbody>
@@ -1410,7 +1427,7 @@ function HistoryItem({ review, onOpen }: { review: Review; onOpen: () => void })
           <span className="font-mono text-sm text-[var(--dim)]">{review.reviewDate}</span>
           <span className="text-lg font-bold">{a.pair}</span>
           {review.record && <span className="font-medium">{review.record}</span>}
-          <span className="font-mono text-sm">平均GIH {fmt1(a.avgGih * 100)}%</span>
+          <span className="font-mono text-sm">{a.pair}平均GIH {fmt1(a.avgArchGih * 100)}%</span>
         </div>
         <p className="mt-1 text-sm text-[var(--dim)]">
           {a.flags.length
