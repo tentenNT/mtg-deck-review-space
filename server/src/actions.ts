@@ -3,7 +3,7 @@
 // 403・429では即停止）と、レビュー履歴の保存・取得を担う。
 // アカウント系IDと試合中の詳細は保存も返却もしない。
 import { defineAction, z, type ActionsModule, type Ctx } from "@hatch/space-sdk";
-import { and, desc, eq } from "drizzle-orm";
+import { and, desc, eq, isNull } from "drizzle-orm";
 import * as schema from "./schema";
 import { SEED_PICK_FLAGS, SEED_PICK_REVIEW, SEED_PICKLOG } from "./seedPick";
 
@@ -322,6 +322,10 @@ async function savePartial(
       if (inserted.length) return null;
       continue; // 先に別ワーカーが書いた。読み直して合流し直す
     }
+    // 旧形式レコードでは bundle_json が NULL の場合がある。SQLでは `= NULL` が
+    // 成立しないため、NULL のときは IS NULL で照合する（型は NOT NULL だが、
+    // 既存データに合わせて広く扱う）。
+    const expectedBundleJson: string | null = row.bundleJson;
     const updated = await db
       .update(schema.draftCache)
       .set({
@@ -333,7 +337,9 @@ async function savePartial(
       .where(
         and(
           eq(schema.draftCache.draftId, draftId),
-          eq(schema.draftCache.bundleJson, row.bundleJson),
+          expectedBundleJson === null
+            ? isNull(schema.draftCache.bundleJson)
+            : eq(schema.draftCache.bundleJson, expectedBundleJson),
         ),
       )
       .returning();

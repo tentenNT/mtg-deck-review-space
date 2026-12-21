@@ -11,12 +11,17 @@ let store = new Map<string, Row>();
 let afterSelectHook: (() => void) | null = null;
 let casMisses = 0;
 
-// drizzle の and(eq(...), eq(...)) 条件から列名→値の対応を取り出す
+// drizzle の and(eq(...), eq(...)/isNull(...)) 条件から列名→値の対応を取り出す。
+// SQLのNULL比較の意味も再現する: `= NULL` は成立せず、IS NULL のときだけ一致する。
 function extractEqPairs(cond: any): Record<string, unknown> {
   const pairs: Record<string, unknown> = {};
+  let sqlText = "";
   const walk = (node: any) => {
     if (!node || typeof node !== "object") return;
     if (Array.isArray(node)) { node.forEach(walk); return; }
+    if (Array.isArray(node.value) && node.value.every((v: unknown) => typeof v === "string")) {
+      sqlText += node.value.join("");
+    }
     if (typeof node.name === "string" && typeof node.columnType === "string") {
       pairs.__lastColumn = node.name;
     }
@@ -26,6 +31,7 @@ function extractEqPairs(cond: any): Record<string, unknown> {
     if (Array.isArray(node.queryChunks)) node.queryChunks.forEach(walk);
   };
   walk(cond);
+  if (/is null/i.test(sqlText)) pairs.__bundleJsonIsNull = true;
   return pairs;
 }
 
@@ -67,7 +73,12 @@ function fakeDb() {
           returning: () => {
             const m = extractEqPairs(cond);
             const row = store.get(String(m.draft_id));
-            if (!row || row.bundleJson !== m.bundle_json) {
+            const bundleMatches =
+              row !== undefined &&
+              (m.__bundleJsonIsNull === true
+                ? row.bundleJson === null
+                : m.bundle_json !== null && row.bundleJson === m.bundle_json);
+            if (!row || !bundleMatches) {
               casMisses += 1;
               return Promise.resolve([]);
             }
@@ -364,5 +375,28 @@ describe("PR-D 部分保存と再開", () => {
     expect(rB.ok).toBe(true);
     expect(rB.record).toBe("6勝3敗");
     expect(rB.decks.length).toBe(2);
+  });
+
+  test("bundle_json がNULLの旧形式キャッシュでも部分保存と再開が進む", async () => {
+    // SQLでは `bundle_json = NULL` が成立しないため、IS NULL で照合しないと
+    // 部分保存がCASに失敗し続ける。フェイクDBはその意味を再現している。
+    store.set(DRAFT_ID, { draftId: DRAFT_ID, picklogText: "P1P1 取: Card A\n", pickCount: 1, bundleJson: null });
+    failPlan = { deck1: 1 };
+    const r1 = await fetchDraft(ctx, { url: URL_ARG });
+    expect(r1.ok).toBe(false);
+    expect(casMisses).toBe(0); // NULL照合で弾かれていない
+    const p1 = JSON.parse(store.get(DRAFT_ID)!.bundleJson!);
+    expect(p1.partial).toBe(true);
+    expect(p1.event?.wins).toBe(6);
+    expect(p1.decks.map((d: any) => d.index)).toEqual([0]);
+    expect(p1.pickCount).toBe(1); // 旧キャッシュのピックログを引き継ぐ
+
+    const r2 = await fetchDraft(ctx, { url: URL_ARG });
+    expect(r2.ok).toBe(true);
+    expect(r2.record).toBe("6勝3敗");
+    expect(r2.pickCount).toBe(1);
+    expect(counts).toEqual({ event: 1, deck0: 1, deck1: 2 }); // draft は再取得なし
+    const done = JSON.parse(store.get(DRAFT_ID)!.bundleJson!);
+    expect(done.partial).toBeUndefined();
   });
 });
