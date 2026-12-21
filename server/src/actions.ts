@@ -147,17 +147,21 @@ async function migratePickData(ctx: Ctx): Promise<void> {
 
 // ドラフト／デッキ／イベント結果URL、またはdraft_id単体からdraft_idを抽出する。
 // デッキURL（/deck/<id>/<n>）ではdeck_indexも取り、主対象として優先する。
-function extractDraftRef(text: string): { draftId: string; deckIndex: number | null } | null {
+function extractDraftRef(
+  text: string,
+): { draftId: string; deckIndex: number | null; mock: boolean } | null {
   const t = text.trim();
+  const mockM = t.match(/\/site_draft_replay\/([0-9a-fA-F]{16,})/);
+  if (mockM?.[1]) return { draftId: mockM[1].toLowerCase(), deckIndex: null, mock: true };
   const deckM = t.match(/\/deck\/([0-9a-fA-F]{16,})\/(\d+)/);
   if (deckM?.[1]) {
-    return { draftId: deckM[1].toLowerCase(), deckIndex: parseInt(deckM[2] ?? "0", 10) };
+    return { draftId: deckM[1].toLowerCase(), deckIndex: parseInt(deckM[2] ?? "0", 10), mock: false };
   }
   const m =
     t.match(/\/(?:draft|picks|details|deck)\/([0-9a-fA-F]{16,})/) ??
     t.match(/draft_id=([0-9a-fA-F]{16,})/);
-  if (m?.[1]) return { draftId: m[1].toLowerCase(), deckIndex: null };
-  if (/^[0-9a-fA-F]{16,}$/.test(t)) return { draftId: t.toLowerCase(), deckIndex: null };
+  if (m?.[1]) return { draftId: m[1].toLowerCase(), deckIndex: null, mock: false };
+  if (/^[0-9a-fA-F]{16,}$/.test(t)) return { draftId: t.toLowerCase(), deckIndex: null, mock: false };
   return null;
 }
 
@@ -716,6 +720,161 @@ function loadDraftBundleShared(ctx: Ctx, draftId: string): Promise<LoadResult> {
   return p;
 }
 
+// ---- モックドラフト ----
+// モックドラフト（site draft）には対戦結果も構築済みデッキも無い。
+// プール（ピックした42枚）とピックログを取得し、デッキは利用者が
+// デッキ構築UIで組む。取得は実ドラフトと同じくdraft_id単位でキャッシュする。
+
+export interface MockPoolCard {
+  index: number;
+  name: string;
+  image: string;
+}
+
+export interface MockBundle {
+  mock: true;
+  expansion: string;
+  pool: MockPoolCard[];
+  picklogText: string;
+  pickCount: number;
+}
+
+type MockLoadResult = { bundle: MockBundle; cached: boolean } | { error: string };
+
+// Scryfallからカード画像URLの対応表を作る。日本語版を優先し、
+// 無いカードは英語版を使う（17Lands側の画像は使わない）。
+// 取得に失敗した場合は空の対応表を返し、表示側はカード名タイルにする。
+export async function fetchScryfallImages(
+  expansion: string,
+  fetchFn: typeof fetch = fetch,
+): Promise<Map<string, string>> {
+  const images = new Map<string, string>();
+  const fetchLang = async (lang: string) => {
+    let url: string | null =
+      `https://api.scryfall.com/cards/search?q=${encodeURIComponent(`set:${expansion.toLowerCase()} lang:${lang}`)}&unique=cards`;
+    while (url) {
+      const res = await fetchFn(url, {
+        headers: {
+          Accept: "application/json",
+          "User-Agent": "MTGDeckReviewSpace/1.0 (personal deck review)",
+        },
+      });
+      if (!res.ok) return;
+      const data = asRecord(await res.json());
+      for (const cardRaw of asArray(data.data)) {
+        const card = asRecord(cardRaw);
+        const name = asStr(card.name).trim();
+        const image = asStr(asRecord(card.image_uris).normal).trim();
+        if (name && image && !images.has(name)) images.set(name, image);
+      }
+      url = data.has_more === true ? asStr(data.next_page) || null : null;
+    }
+  };
+  try {
+    await fetchLang("ja");
+    await fetchLang("en");
+  } catch {
+    // 画像が無くてもレビュー自体は成立するため、失敗は握りつぶす。
+  }
+  return images;
+}
+
+// モックドラフトJSONからプールとピックログを作る（純関数、テスト対象）。
+export function mockBundleFromJson(
+  data: unknown,
+  images: Map<string, string>,
+): MockBundle | null {
+  const root = asRecord(data);
+  const picksRaw = asArray(root.picks).map(asRecord);
+  if (!picksRaw.length) return null;
+  const picks = [...picksRaw].sort(
+    (a, b) => asNum(a.pack_number) - asNum(b.pack_number) || asNum(a.pick_number) - asNum(b.pick_number),
+  );
+  const pool: MockPoolCard[] = [];
+  for (const pick of picks) {
+    const name = asStr(asRecord(pick.pick).name).trim();
+    if (!name) continue;
+    pool.push({ index: pool.length, name, image: images.get(name) ?? "" });
+  }
+  if (!pool.length) return null;
+  const converted = picklogFromDraftJson(data);
+  return {
+    mock: true,
+    expansion: asStr(root.expansion),
+    pool,
+    picklogText: converted.picklogText,
+    pickCount: converted.pickCount,
+  };
+}
+
+function parseMockBundle(json: string | undefined): MockBundle | null {
+  if (!json) return null;
+  try {
+    const parsed = JSON.parse(json) as Record<string, unknown>;
+    if (parsed.mock !== true || !Array.isArray(parsed.pool)) return null;
+    return parsed as unknown as MockBundle;
+  } catch {
+    return null;
+  }
+}
+
+async function loadMockBundle(ctx: Ctx, draftId: string): Promise<MockLoadResult> {
+  const db = ctx.db<typeof schema>();
+  const cachedRows = await db
+    .select()
+    .from(schema.draftCache)
+    .where(eq(schema.draftCache.draftId, draftId));
+  const cached = parseMockBundle(cachedRows[0]?.bundleJson);
+  if (cached) return { bundle: cached, cached: true };
+
+  const json = await fetch17Json(`/data/site_draft_replay?draft_id=${draftId}`);
+  const expansion = asStr(asRecord(json).expansion);
+  const images = expansion ? await fetchScryfallImages(expansion) : new Map<string, string>();
+  const bundle = mockBundleFromJson(json, images);
+  if (!bundle) {
+    return { error: "モックドラフトのピックを読み取れませんでした。URLが正しいか確認してください。" };
+  }
+  await db
+    .insert(schema.draftCache)
+    .values({
+      draftId,
+      picklogText: bundle.picklogText,
+      pickCount: bundle.pickCount,
+      bundleJson: JSON.stringify(bundle),
+      fetchedAt: new Date(),
+    })
+    .onConflictDoUpdate({
+      target: schema.draftCache.draftId,
+      set: {
+        picklogText: bundle.picklogText,
+        pickCount: bundle.pickCount,
+        bundleJson: JSON.stringify(bundle),
+        fetchedAt: new Date(),
+      },
+    });
+  return { bundle, cached: false };
+}
+
+const inFlightMockBundles = new Map<string, Promise<MockLoadResult>>();
+
+function loadMockBundleShared(ctx: Ctx, draftId: string): Promise<MockLoadResult> {
+  const existing = inFlightMockBundles.get(draftId);
+  if (existing) return existing;
+  const p = loadMockBundle(ctx, draftId).finally(() => {
+    inFlightMockBundles.delete(draftId);
+  });
+  inFlightMockBundles.set(draftId, p);
+  return p;
+}
+
+const basicsSchema = z.object({
+  W: z.number().int().min(0).max(40).default(0),
+  U: z.number().int().min(0).max(40).default(0),
+  B: z.number().int().min(0).max(40).default(0),
+  R: z.number().int().min(0).max(40).default(0),
+  G: z.number().int().min(0).max(40).default(0),
+});
+
 // 自動判定: 判定パケットから判定文とピックレビューを生成する。
 // ドラフト＋デッキごとに1回だけ生成して保存し、同じURLの再入力では
 // 保存済みの判定を返す（再生成は force のときだけ）。
@@ -747,7 +906,7 @@ const JUDGE_SYSTEM = `あなたはMTGリミテッド（ドラフト）のデッ�
 judgment（判定文）は次の構成で書くこと:
 - ## 総合評価: レター評価（A/B/C/D帯）と一文の要約。レター評価は太字にする
 - ## 項目別評価: カードパワー／カーブ／インタラクション／シナジー／マナ／フィニッシャーを表（項目・評価・根拠）で示す。根拠にはパケットの数値とトロフィー中央値との差を入れる
-- ## 勝敗の切り分け: 構築の問題か、ピックの問題か、運か。複数デッキ使用時はデッキごとの戦績にも触れる
+- ## 勝敗の切り分け: 構築の問題か、ピックの問題か、運か。複数デッキ使用時はデッキごとの戦績にも触れる。戦績がモックドラフト（対戦結果なし）の場合は、勝敗の切り分けは対象外としてその旨を一文で述べ、構築評価とピック評価に寄せる
 - ## 組み直し案: サイドボードとの具体的な入替をカード名で示す。スプラッシュの是非はマナ源の数で判断する
 - ## 次回への持ち帰り: 次のドラフトで使える具体的なピック基準を3点まで、番号付きリストで
 
@@ -1153,6 +1312,11 @@ export const Actions = {
             retryGuide,
         );
       }
+      if (ref.mock) {
+        return fail(
+          "これはモックドラフトのURLです。「モックドラフト」タブで取得してください。" + retryGuide,
+        );
+      }
       const { draftId, deckIndex: specifiedIndex } = ref;
       const respond = (bundle: DraftBundle, cached: boolean): FetchDraftResult => {
         const specified =
@@ -1204,6 +1368,130 @@ export const Actions = {
     },
   }),
 
+
+  fetchMockDraft: defineAction({
+    description:
+      "17Landsのモックドラフト（site_draft_replay）URLからプールとピックログをサーバー側で取得する（draft_id単位でキャッシュ）。カード画像はScryfallの日本語版を優先し、無い場合は英語版を使う。",
+    request: z.object({ url: z.string().trim().min(1).max(500) }),
+    response: z.object({
+      ok: z.boolean(),
+      draftId: z.string(),
+      cached: z.boolean(),
+      error: z.string(),
+      expansion: z.string(),
+      pool: z.array(
+        z.object({ index: z.number(), name: z.string(), image: z.string() }),
+      ),
+      picklogText: z.string(),
+      pickCount: z.number(),
+    }),
+    async handler(ctx, args) {
+      const fail = (error: string) => ({
+        ok: false,
+        draftId: "",
+        cached: false,
+        error,
+        expansion: "",
+        pool: [],
+        picklogText: "",
+        pickCount: 0,
+      });
+      const ref = extractDraftRef(args.url);
+      if (!ref) {
+        return fail(
+          "URLからdraft_idを読み取れませんでした。https://www.17lands.com/site_draft_replay/<draft_id>/1/1 の形式、またはdraft_id単体を貼ってください。",
+        );
+      }
+      try {
+        const result = await loadMockBundleShared(ctx, ref.draftId);
+        if ("error" in result) return fail(result.error);
+        return {
+          ok: true,
+          draftId: ref.draftId,
+          cached: result.cached,
+          error: "",
+          expansion: result.bundle.expansion,
+          pool: result.bundle.pool,
+          picklogText: result.bundle.picklogText,
+          pickCount: result.bundle.pickCount,
+        };
+      } catch (e) {
+        const now = new Intl.DateTimeFormat("ja-JP", {
+          timeZone: "Asia/Tokyo",
+          dateStyle: "medium",
+          timeStyle: "short",
+        }).format(new Date());
+        if (e instanceof FetchStop) {
+          const hint =
+            e.status === 404
+              ? "このdraft_idのモックドラフトが見つかりませんでした。URLが正しいか確認してください。"
+              : e.status === 403 || e.status === 429
+                ? "17Lands側で接続が制限されています。時間をおいてから再試行してください（自動リトライはしていません）。"
+                : "17Landsから取得できませんでした。";
+          return fail(`${hint}（${e.message}、${now}）時間を置いて再試行してください。`);
+        }
+        return fail(`取得中にエラーが起きました（${now}）。時間を置いて再試行してください。`);
+      }
+    },
+  }),
+
+  getMockDeck: defineAction({
+    description: "モックドラフトのデッキ構築状態（サイド割当と基本地形枚数）を返す。未保存なら初期状態。",
+    request: z.object({ draftId: z.string().min(1).max(100) }),
+    response: z.object({
+      sideIndexes: z.array(z.number()),
+      basics: basicsSchema,
+    }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const rows = await db
+        .select()
+        .from(schema.mockDecks)
+        .where(eq(schema.mockDecks.draftId, args.draftId));
+      const row = rows[0];
+      const empty = { W: 0, U: 0, B: 0, R: 0, G: 0 };
+      if (!row) return { sideIndexes: [], basics: empty };
+      let sideIndexes: number[] = [];
+      let basics = empty;
+      try {
+        const parsedSide = JSON.parse(row.sideJson) as unknown;
+        if (Array.isArray(parsedSide)) {
+          sideIndexes = parsedSide.filter((v): v is number => typeof v === "number");
+        }
+      } catch {
+        sideIndexes = [];
+      }
+      try {
+        basics = basicsSchema.parse(JSON.parse(row.basicsJson) as unknown);
+      } catch {
+        basics = empty;
+      }
+      return { sideIndexes, basics };
+    },
+  }),
+
+  saveMockDeck: defineAction({
+    description: "モックドラフトのデッキ構築状態（サイド割当と基本地形枚数）を保存する。",
+    request: z.object({
+      draftId: z.string().min(1).max(100),
+      sideIndexes: z.array(z.number().int().min(0).max(200)).max(200),
+      basics: basicsSchema,
+    }),
+    response: z.object({ ok: z.boolean() }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const sideJson = JSON.stringify([...new Set(args.sideIndexes)].sort((a, b) => a - b));
+      const basicsJson = JSON.stringify(args.basics);
+      await db
+        .insert(schema.mockDecks)
+        .values({ draftId: args.draftId, sideJson, basicsJson, updatedAt: new Date() })
+        .onConflictDoUpdate({
+          target: schema.mockDecks.draftId,
+          set: { sideJson, basicsJson, updatedAt: new Date() },
+        });
+      return { ok: true };
+    },
+  }),
 
   judgeDraft: defineAction({
     description:

@@ -68,6 +68,19 @@ export const meta = sqliteTable("meta", {
   value: text("value").notNull(),
 });
 
+// モックドラフトのデッキ構築状態。ドラフトごとに1件だけ保持し、
+// 再訪時にメイン／サイドの割当と基本地形枚数を復元する。
+export const mockDecks = sqliteTable("mock_decks", {
+  draftId: text("draft_id").primaryKey(),
+  // サイドボード側にあるプール内インデックスのJSON配列。
+  sideJson: text("side_json").notNull().default("[]"),
+  // 基本地形の枚数 {"W":0,"U":0,"B":0,"R":0,"G":0}。
+  basicsJson: text("basics_json").notNull().default("{}"),
+  updatedAt: integer("updated_at", { mode: "timestamp_ms" })
+    .notNull()
+    .$defaultFn(() => new Date()),
+});
+
 // 17Landsからサーバー側取得したドラフト一式のキャッシュ。
 // 同じdraft_idは再取得しない（ドラフトごとに取得は1セット）。
 // bundle_json はアカウント系ID・試合内詳細を除いた整形済みデータのみ。

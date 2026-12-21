@@ -1,4 +1,4 @@
-import { useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { SafeAreaTopScrim } from "@hatch/space-sdk/client";
 import { actionFields } from "@hatch/space-sdk/fields" with { type: "macro" };
@@ -7,6 +7,7 @@ import { api, type ApiResponse } from "./api";
 import {
 analyze,
 buildPacket,
+cardInfoOf,
 createLatestRequestGuard,
 dispName,
 fmt0,
@@ -20,11 +21,20 @@ type Analysis,
 type CardRow,
 } from "./analysis";
 import { parseMarkdownBlocks, type InlineSegment } from "./markdown";
+import {
+  BASIC_NAMES,
+  buildMockDeckText,
+  canJudge,
+  EMPTY_BASICS,
+  mainTotal,
+  type Basics,
+  type PoolCard,
+} from "./mockdeck";
 
 const FIELDS = actionFields<typeof Actions>();
 
 type Review = ApiResponse<typeof api, "listReviews">["reviews"][number];
-type Tab = "create" | "history" | "help";
+type Tab = "create" | "mock" | "history" | "help";
 
 const COLOR_JA: Record<string, string> = { W: "白", U: "青", B: "黒", R: "赤", G: "緑" };
 
@@ -43,6 +53,7 @@ export function App() {
       <SafeAreaTopScrim backgroundColor="var(--bg)" />
       <main className="mx-auto w-full max-w-3xl px-4 pb-44">
         {tab === "create" && <CreateTab onSaved={() => setTab("history")} />}
+        {tab === "mock" && <MockTab onSaved={() => setTab("history")} />}
         {tab === "history" &&
           (detailId === null ? (
             <HistoryTab onOpen={setDetailId} />
@@ -55,10 +66,11 @@ export function App() {
         aria-label="タブ"
         className="fixed inset-x-0 bottom-0 border-t border-[var(--border)] bg-[var(--surface)] pb-safe"
       >
-        <div className="mx-auto grid max-w-3xl grid-cols-3">
+        <div className="mx-auto grid max-w-3xl grid-cols-4">
           {(
             [
               ["create", "レビュー作成"],
+              ["mock", "モックドラフト"],
               ["history", "履歴"],
               ["help", "使い方"],
             ] as [Tab, string][]
@@ -101,6 +113,355 @@ function deckSectionLines(f: FetchedDraft | null, selected: number): string[] {
   }
   if (f.provisional) lines.push("戦績は暫定（イベント進行中）");
   return lines;
+}
+
+const MOCK_RECORD = "モックドラフト（対戦結果なし）";
+
+function MockTab({ onSaved }: { onSaved: () => void }) {
+  const queryClient = useQueryClient();
+  const [url, setUrl] = useState("");
+  const [draftId, setDraftId] = useState("");
+  const [pool, setPool] = useState<PoolCard[]>([]);
+  const [picklogText, setPicklogText] = useState("");
+  const [side, setSide] = useState<Set<number>>(new Set());
+  const [basics, setBasics] = useState<Basics>(EMPTY_BASICS);
+  const [loaded, setLoaded] = useState(false);
+  const [notice, setNotice] = useState("");
+  const [error, setError] = useState("");
+  const [judgeResult, setJudgeResult] = useState<{
+    judgment: string;
+    pickReview: string;
+    cached: boolean;
+  } | null>(null);
+  const [judgeError, setJudgeError] = useState("");
+  const judgeGuardRef = useRef(createLatestRequestGuard());
+  const saveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  const fetchMock = useMutation({
+    mutationFn: () => api.fetchMockDraft({ url: url.trim() }),
+    onSuccess: async (r) => {
+      if (!r.ok) {
+        setError(r.error);
+        setNotice("");
+        return;
+      }
+      setError("");
+      setDraftId(r.draftId);
+      setPool(r.pool);
+      setPicklogText(r.picklogText);
+      setJudgeResult(null);
+      setJudgeError("");
+      judgeGuardRef.current.begin();
+      try {
+        const saved = await api.getMockDeck({ draftId: r.draftId });
+        setSide(new Set(saved.sideIndexes));
+        setBasics(saved.basics);
+      } catch {
+        setSide(new Set());
+        setBasics(EMPTY_BASICS);
+      }
+      setLoaded(true);
+      setNotice(
+        (r.cached
+          ? "キャッシュから読み込みました（17Landsへ再取得していません）。"
+          : "17Landsから取得しました（次回からはキャッシュを使います）。") +
+          ` ${r.expansion}、${r.pickCount}ピック。カード画像をクリックするとメイン／サイドが切り替わります。`,
+      );
+    },
+    onError: (e) => {
+      setNotice("");
+      setError(
+        `取得できませんでした: ${e instanceof Error ? e.message : String(e)}。時間を置いて再試行してください。`,
+      );
+    },
+  });
+
+  const saveDeck = useMutation({
+    mutationFn: (vars: { draftId: string; sideIndexes: number[]; basics: Basics }) =>
+      api.saveMockDeck(vars),
+  });
+
+  // 構築状態が変わるたびに少し待って保存する（再訪時の復元用）。
+  useEffect(() => {
+    if (!loaded || !draftId) return;
+    if (saveTimerRef.current) clearTimeout(saveTimerRef.current);
+    saveTimerRef.current = setTimeout(() => {
+      saveDeck.mutate({ draftId, sideIndexes: [...side], basics });
+    }, 600);
+    return () => {
+      if (saveTimerRef.current) clearTimeout(saveTimerRef.current);
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [side, basics, draftId, loaded]);
+
+  const deckText = useMemo(
+    () => (loaded ? buildMockDeckText(pool, side, basics) : ""),
+    [loaded, pool, side, basics],
+  );
+  const analysis = useMemo(
+    () => (loaded ? analyze(deckText, MOCK_RECORD, picklogText) : null),
+    [loaded, deckText, picklogText],
+  );
+  const total = loaded ? mainTotal(pool, side, basics) : 0;
+  const judgeable = loaded && canJudge(pool, side, basics);
+
+  const judge = useMutation({
+    mutationFn: (vars: { analysis: Analysis; deckText: string; force: boolean; seq: number }) =>
+      api.judgeDraft({
+        draftId,
+        deckIndex: 0,
+        packet: buildPacket(vars.analysis),
+        deckText: vars.deckText,
+        record: MOCK_RECORD,
+        picklogText,
+        pickFlags: vars.analysis.picklogFlags.join("\n"),
+        deckSummary: "",
+        diffSummary: "",
+        reviewDate: todayJst(),
+        force: vars.force,
+      }),
+    onSuccess: (r, vars) => {
+      if (!judgeGuardRef.current.isCurrent(vars.seq)) return;
+      if (!r.ok) {
+        setJudgeError(r.error);
+        return;
+      }
+      setJudgeError("");
+      setJudgeResult({ judgment: r.judgment, pickReview: r.pickReview, cached: r.cached });
+      void queryClient.invalidateQueries({ queryKey: ["reviews"] });
+    },
+    onError: (e, vars) => {
+      if (!judgeGuardRef.current.isCurrent(vars.seq)) return;
+      setJudgeError(`判定できませんでした: ${e instanceof Error ? e.message : String(e)}`);
+    },
+  });
+
+  const startJudge = (force: boolean) => {
+    if (!analysis || !judgeable) return;
+    const seq = judgeGuardRef.current.begin();
+    judge.mutate({ analysis, deckText, force, seq });
+  };
+
+  const toggleCard = (index: number) => {
+    setSide((prev) => {
+      const next = new Set(prev);
+      if (next.has(index)) next.delete(index);
+      else next.add(index);
+      return next;
+    });
+    setJudgeResult(null);
+    setJudgeError("");
+  };
+
+  const sortedPool = useMemo(
+    () =>
+      [...pool].sort((a, b) => {
+        const ca = cardInfoOf(a.name)?.cmc ?? 99;
+        const cb = cardInfoOf(b.name)?.cmc ?? 99;
+        return ca - cb || a.index - b.index;
+      }),
+    [pool],
+  );
+  const mainCards = sortedPool.filter((c) => !side.has(c.index));
+  const sideCards = sortedPool.filter((c) => side.has(c.index));
+
+  const tile = (card: PoolCard) => {
+    const info = cardInfoOf(card.name);
+    return (
+      <button
+        key={card.index}
+        type="button"
+        onClick={() => toggleCard(card.index)}
+        aria-label={`${jaName(card.name)}を${side.has(card.index) ? "メインへ戻す" : "サイドボードへ移す"}`}
+        className="overflow-hidden rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] text-left"
+      >
+        {card.image ? (
+          <img src={card.image} alt={jaName(card.name)} loading="lazy" className="aspect-[488/680] w-full object-cover" />
+        ) : (
+          <span className="flex aspect-[488/680] w-full items-center justify-center p-2 text-center text-xs">
+            {jaName(card.name)}
+          </span>
+        )}
+        <span className="block px-1 py-1 text-[11px] leading-tight">
+          {jaName(card.name)}
+          {info ? ` / GIH ${fmt1(info.gih * 100)}%` : ""}
+        </span>
+      </button>
+    );
+  };
+
+  return (
+    <section className="pt-4">
+      <h1 className="text-xl font-bold">モックドラフト</h1>
+      <p className="mt-1 text-sm text-[var(--dim)]">
+        17Landsのモックドラフト（site_draft_replay）URLを貼ると、ピックしたカードが全てメインデッキに入った状態で並びます。カード画像をクリックするとサイドボードへ移り、もう一度クリックで戻ります。基本地形を足して40枚以上にすると判定できます。
+      </p>
+      <div className="mt-3 flex gap-2">
+        <input
+          {...FIELDS.fetchMockDraft.url}
+          aria-label="モックドラフトURL"
+          value={url}
+          onChange={(e) => setUrl(e.target.value)}
+          placeholder="https://www.17lands.com/site_draft_replay/<draft_id>/1/1"
+          className="min-h-11 flex-1 rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] px-3 text-sm"
+        />
+        <button
+          type="button"
+          disabled={fetchMock.isPending || url.trim() === ""}
+          onClick={() => fetchMock.mutate()}
+          className="min-h-11 rounded-[var(--radius)] bg-[var(--accent)] px-4 text-sm font-bold text-[var(--on-accent)] disabled:opacity-50"
+        >
+          {fetchMock.isPending ? "取得中…" : "プールを取得"}
+        </button>
+      </div>
+      {notice && (
+        <p role="status" className="mt-2 text-sm text-[var(--dim)]">
+          {notice}
+        </p>
+      )}
+      {error && (
+        <p role="alert" className="mt-2 rounded-[var(--radius)] border border-[var(--danger)] px-3 py-2 text-sm text-[var(--danger)]">
+          {error}
+        </p>
+      )}
+
+      {loaded && analysis && (
+        <>
+          <SectionTitle>デッキ概要</SectionTitle>
+          <div className="mt-2 rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] p-3 text-sm">
+            <p>
+              メイン <strong>{total}枚</strong>（呪文{analysis.spells}・土地{analysis.lands}）／
+              サイド {sideCards.length}枚
+              {total < 40 ? `／あと${40 - total}枚で判定できます` : ""}
+            </p>
+            <p className="mt-1">
+              色 {analysis.pair || "未確定"}／平均GIH {fmt1(analysis.avgGih * 100)}%／除去{" "}
+              {analysis.removal}枚／2マナ生物 {analysis.twoDrop}枚
+            </p>
+            <p className="mt-1">
+              カーブ: {analysis.curve.map(([cmc, n]) => `${cmc}:${n}`).join(" ")}
+            </p>
+            {analysis.missingCount > 0 && (
+              <p className="mt-1 text-[var(--danger)]">
+                未照合カードが{analysis.missingCount}枚あります（{analysis.missing.join("、")}）。
+              </p>
+            )}
+          </div>
+
+          <SectionTitle>基本地形</SectionTitle>
+          <div className="mt-2 grid grid-cols-5 gap-2">
+            {(["W", "U", "B", "R", "G"] as (keyof Basics)[]).map((color) => (
+              <div
+                key={color}
+                className="rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] p-2 text-center"
+              >
+                <p className="text-xs text-[var(--dim)]">
+                  {BASIC_JA[BASIC_NAMES[color]]}（{COLOR_JA[color]}）
+                </p>
+                <p className="text-lg font-bold">{basics[color]}</p>
+                <div className="flex justify-center gap-1">
+                  <button
+                    type="button"
+                    aria-label={`${BASIC_JA[BASIC_NAMES[color]]}を減らす`}
+                    disabled={basics[color] <= 0}
+                    onClick={() => setBasics((b) => ({ ...b, [color]: Math.max(0, b[color] - 1) }))}
+                    className="min-h-9 min-w-9 rounded border border-[var(--border)] text-sm disabled:opacity-40"
+                  >
+                    −
+                  </button>
+                  <button
+                    type="button"
+                    aria-label={`${BASIC_JA[BASIC_NAMES[color]]}を増やす`}
+                    onClick={() => setBasics((b) => ({ ...b, [color]: b[color] + 1 }))}
+                    className="min-h-9 min-w-9 rounded border border-[var(--border)] text-sm"
+                  >
+                    ＋
+                  </button>
+                </div>
+              </div>
+            ))}
+          </div>
+
+          <SectionTitle>メインデッキ（{mainCards.length}枚）</SectionTitle>
+          <div className="mt-2 grid grid-cols-3 gap-2 sm:grid-cols-4">{mainCards.map(tile)}</div>
+
+          <SectionTitle>サイドボード（{sideCards.length}枚）</SectionTitle>
+          {sideCards.length ? (
+            <div className="mt-2 grid grid-cols-3 gap-2 sm:grid-cols-4">{sideCards.map(tile)}</div>
+          ) : (
+            <p className="mt-1 text-sm text-[var(--dim)]">サイドボードは空です。</p>
+          )}
+
+          <div className="mt-6">
+            <button
+              type="button"
+              disabled={!judgeable || judge.isPending}
+              onClick={() => startJudge(false)}
+              className="min-h-12 w-full rounded-[var(--radius)] bg-[var(--accent)] px-4 py-3 text-base font-bold text-[var(--on-accent)] disabled:opacity-50"
+            >
+              {judge.isPending
+                ? "判定中…"
+                : judgeable
+                  ? "このデッキで判定する"
+                  : `40枚以上にしてください（現在${total}枚）`}
+            </button>
+            {judge.isPending && (
+              <p className="mt-2 text-sm text-[var(--dim)]">判定中です。少しお待ちください…</p>
+            )}
+            {judgeError && (
+              <div className="mt-2">
+                <p role="alert" className="rounded-[var(--radius)] border border-[var(--danger)] px-3 py-2 text-sm text-[var(--danger)]">
+                  {judgeError}
+                </p>
+                <button
+                  type="button"
+                  disabled={judge.isPending}
+                  onClick={() => startJudge(false)}
+                  className="mt-2 min-h-11 rounded-[var(--radius)] border border-[var(--accent)] px-4 py-2 text-sm font-bold text-[var(--accent)] disabled:opacity-50"
+                >
+                  判定を再試行
+                </button>
+              </div>
+            )}
+            {judgeResult && (
+              <div className="mt-2">
+                <p className="text-xs text-[var(--dim)]">
+                  {judgeResult.cached
+                    ? "保存済みの判定です（再生成していません）。履歴にも保存されています。"
+                    : "判定を生成し、履歴に保存しました。"}
+                </p>
+                <h3 className="mt-3 text-sm font-bold">判定文（自動）</h3>
+                <div className="mt-2">
+                  <MarkdownView text={judgeResult.judgment} />
+                </div>
+                <h3 className="mt-4 text-sm font-bold">ピックレビュー（自動）</h3>
+                <div className="mt-2">
+                  <MarkdownView text={judgeResult.pickReview} />
+                </div>
+                <div className="mt-3 flex flex-wrap gap-2">
+                  <button
+                    type="button"
+                    onClick={onSaved}
+                    className="min-h-11 rounded-[var(--radius)] border border-[var(--accent)] px-4 py-2 text-sm font-bold text-[var(--accent)]"
+                  >
+                    履歴で開く
+                  </button>
+                  <button
+                    type="button"
+                    disabled={judge.isPending}
+                    onClick={() => startJudge(true)}
+                    className="min-h-11 rounded-[var(--radius)] border border-[var(--border)] px-4 py-2 text-sm font-bold text-[var(--dim)] disabled:opacity-50"
+                  >
+                    再判定する
+                  </button>
+                </div>
+              </div>
+            )}
+          </div>
+        </>
+      )}
+    </section>
+  );
 }
 
 function CreateTab({ onSaved }: { onSaved: () => void }) {
@@ -623,7 +984,7 @@ function CardList({ rows, pair, showInclusion }: { rows: CardRow[]; pair: string
   );
 }
 
-function SectionTitle({ children }: { children: string }) {
+function SectionTitle({ children }: { children: React.ReactNode }) {
   return <h2 className="mt-7 text-base font-bold">{children}</h2>;
 }
 

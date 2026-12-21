@@ -204,6 +204,12 @@ export interface PickAnalysis {
   advice: string[];
 }
 
+// カード名から事前計算情報を引く（モックドラフトのカード表示用）。
+export function cardInfoOf(name: string): CardInfo | undefined {
+  const resolved = resolve(name);
+  return resolved ? PRE.cards[resolved] : undefined;
+}
+
 export function jaName(name: string): string {
   return PRE.cards[name]?.name_ja ?? name;
 }
