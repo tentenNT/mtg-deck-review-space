@@ -190,6 +190,60 @@ describe("構築状態の自動保存", () => {
     expect(autosave.hasUnsaved()).toBe(true);
   });
 
+  test("flush実行中に新しい変更が来たら、その保存完了まで待つ", async () => {
+    const saved: DeckSaveState[] = [];
+    let releaseFirst!: () => void;
+    let first = true;
+    const autosave = createDeckAutosave(async (s) => {
+      if (first) {
+        first = false;
+        await new Promise<void>((r) => {
+          releaseFirst = r;
+        });
+        throw new Error("A failed");
+      }
+      saved.push(s);
+    }, 1000); // タイマーでは保存されない長さにし、flush の保証だけを見る
+    autosave.markReady("draft-a");
+    autosave.schedule({ draftId: "draft-a", sideIndexes: [1], basics: EMPTY_BASICS });
+    const flushing = autosave.flush();
+    await sleep(5); // 状態Aの保存が始まるのを待つ
+    autosave.schedule({ draftId: "draft-a", sideIndexes: [1, 2], basics: EMPTY_BASICS });
+    releaseFirst(); // Aの保存を失敗させる
+    await flushing; // Bの保存成功で解決する（Aの失敗だけでは解決しない）
+    expect(saved.map((s) => s.sideIndexes)).toEqual([[1, 2]]);
+    expect(autosave.hasUnsaved()).toBe(false);
+  });
+
+  test("flush実行中に来た新しい変更の保存も失敗したら flush が失敗を通知する", async () => {
+    const saved: DeckSaveState[] = [];
+    let releaseFirst!: () => void;
+    let calls = 0;
+    const autosave = createDeckAutosave(async (s) => {
+      calls += 1;
+      if (calls === 1) {
+        await new Promise<void>((r) => {
+          releaseFirst = r;
+        });
+        throw new Error("A failed");
+      }
+      if (calls === 2) throw new Error("B failed");
+      saved.push(s);
+    }, 1000);
+    autosave.markReady("draft-a");
+    autosave.schedule({ draftId: "draft-a", sideIndexes: [1], basics: EMPTY_BASICS });
+    const flushing = autosave.flush();
+    await sleep(5);
+    autosave.schedule({ draftId: "draft-a", sideIndexes: [1, 2], basics: EMPTY_BASICS });
+    releaseFirst();
+    await expect(flushing).rejects.toThrow("B failed");
+    expect(autosave.hasUnsaved()).toBe(true);
+    // 失敗した最新状態（B）は保持され、再試行で保存できる
+    await autosave.retry();
+    expect(saved.map((s) => s.sideIndexes)).toEqual([[1, 2]]);
+    expect(autosave.hasUnsaved()).toBe(false);
+  });
+
   test("取得エラー後は復元済みドラフトの自動保存だけが再開する", async () => {
     const saved: DeckSaveState[] = [];
     const autosave = createDeckAutosave(async (s) => {

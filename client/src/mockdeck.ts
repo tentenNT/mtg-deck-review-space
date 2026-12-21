@@ -130,15 +130,21 @@ export function createDeckAutosave(
   };
 
   const flush = async (): Promise<void> => {
-    if (timer) {
-      clearTimeout(timer);
-      timer = null;
+    // 保存の完了を待つ間に新しい変更が来たら、その状態も保存してから終える。
+    // flush 完了時点で、完了までに発生した最新の保存対象が保存済みであることを保証する。
+    for (;;) {
+      if (timer) {
+        clearTimeout(timer);
+        timer = null;
+      }
+      if (pending) {
+        appendSave(pending, latestSeq);
+        pending = null;
+      }
+      const current = chain;
+      await current;
+      if (!pending && chain === current) break;
     }
-    if (pending) {
-      appendSave(pending, latestSeq);
-      pending = null;
-    }
-    await chain;
     // 最新状態が未保存（失敗保持中）の場合は失敗を呼び出し側へ伝える。
     if (failed && failed.seq === latestSeq) throw failed.error;
   };
@@ -191,8 +197,8 @@ export function createDeckAutosave(
       if (!failed) return;
       const { state, seq } = failed;
       appendSave(state, seq);
-      await chain;
-      if (failed && failed.seq === latestSeq) throw failed.error;
+      // 再試行の完了待ちの間に来た新しい変更も含めて保存し、失敗は伝える。
+      await flush();
     },
     hasUnsaved: () => pending !== null || failed !== null,
     dispose: flush,
