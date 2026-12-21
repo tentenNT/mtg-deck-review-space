@@ -150,6 +150,25 @@ describe("analyzePicks: 比較対象がないピックを数えない（#3）", 
     expect(pk.inColorTop).toBe(1);
   });
 
+  test("流したカードの一部だけ照合できないピックは比較不能になる", () => {
+    const pk = analyzePicks(
+      [
+        "P1P1 取: Munitions Enthusiast",
+        "流: Planetary Bombardment、Not A Real Card XYZ、Forest",
+        "P1P2 取: Munitions Enthusiast",
+        "流: Planetary Bombardment、Forest",
+      ].join("\n"),
+      "RG",
+      false,
+    );
+    expect(pk.total).toBe(2);
+    // 未照合を含むP1P1は比較集計から外れ、照合できたP1P2だけが対象になる。
+    expect(pk.comparable).toBe(1);
+    expect(pk.packTop).toBe(1);
+    expect(pk.inColorComparable).toBe(1);
+    expect(pk.inColorTop).toBe(1);
+  });
+
   test("サンプルドらフトの集計が比較可能ベースになる", () => {
     const pk = analyzePicks(SAMPLE_PICKLOG, "RG", true);
     expect(pk.total).toBe(42);

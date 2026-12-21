@@ -442,6 +442,8 @@ export function analyze(
 }
 
 const BASIC_LANDS = new Set(["Plains", "Island", "Swamp", "Mountain", "Forest", "Wastes"]);
+// 照合できない基本土地名（データに無いWastes等）を未照合と誤認しないための正規化済み集合。
+const BASIC_LAND_NAMES_NORM = new Set([...BASIC_LANDS].map((n) => normalize(n)));
 
 interface ParsedPick {
   pack: number;
@@ -517,18 +519,29 @@ export function analyzePicks(text: string, pair: string, deckRemovalShort: boole
     const taken = resolve(p.taken);
     if (taken === undefined) continue;
     const label = `P${p.pack}P${p.pick}`;
-    const passed = splitPassed(p.passedRaw)
-      .map((x) => resolve(x))
-      .filter((r): r is string => r !== undefined && !BASIC_LANDS.has(r));
+    // 基本土地は比較対象から除外する。基本土地以外の流したカードに未照合が
+    // 1枚でもあれば、比較対象の一部が欠落しているため、そのピック全体を
+    // 比較不能として扱う（照合できた分だけで集計しない）。
+    const passed: string[] = [];
+    let hasUnresolvedPassed = false;
+    for (const rawName of splitPassed(p.passedRaw)) {
+      const r = resolve(rawName);
+      if (r === undefined) {
+        if (!BASIC_LAND_NAMES_NORM.has(normalize(rawName))) hasUnresolvedPassed = true;
+        continue;
+      }
+      if (!BASIC_LANDS.has(r)) passed.push(r);
+    }
     total += 1;
-    // 比較対象がないピック（流したカードが空、または基本土地のみ）は
+    // 比較対象がないピック（流したカードが空、基本土地のみ、または未照合を含む）は
     // 空虚に「1位」へ数えない。分母・分子とも比較可能なピックだけを対象にする。
     const inColorPassed = passed.filter(inColor);
-    if (passed.length > 0) {
+    const comparablePick = !hasUnresolvedPassed && passed.length > 0;
+    if (comparablePick) {
       comparable += 1;
       if (passed.every((x) => gih(taken) >= gih(x))) packTop += 1;
     }
-    if (inColor(taken) && inColorPassed.length > 0) {
+    if (comparablePick && inColor(taken) && inColorPassed.length > 0) {
       inColorComparable += 1;
       if (inColorPassed.every((x) => gih(taken) >= gih(x))) inColorTop += 1;
     }
