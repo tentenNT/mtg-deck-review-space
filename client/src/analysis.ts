@@ -197,6 +197,10 @@ export interface PickAnalysis {
   flags: PickFlag[];
   passedOwnRemoval: PassedOwnRemoval[];
   passedOwnRemovalScenes: number;
+  // 自色除去（環境平均GIH以上）がパックに提示された場面数と、そのうち取った場面数。
+  // 除去不足の主因（提示の少なさ／流した判断）を切り分ける分母になる。
+  removalOfferScenes: number;
+  removalTakenScenes: number;
   advice: string[];
 }
 
@@ -514,6 +518,8 @@ export function analyzePicks(text: string, pair: string, deckRemovalShort: boole
   let inColorComparable = 0;
   const flagged: PickFlag[] = [];
   const passedOwnRemoval: PassedOwnRemoval[] = [];
+  let removalOfferScenes = 0;
+  let removalTakenScenes = 0;
 
   for (const p of parsePicklog(text)) {
     const taken = resolve(p.taken);
@@ -549,18 +555,28 @@ export function analyzePicks(text: string, pair: string, deckRemovalShort: boole
     // 集計と旗立て）からも除外する。一部だけ照合できた情報を根拠に評価・助言を
     // 生成しないため、全分析項目で未照合の扱いを一貫させる。
     if (hasUnresolvedPassed) continue;
-    // 流した自色除去は、環境平均GIH以上のものだけを「実質的な場面」として数える。
-    for (const cand of passed) {
-      const info = PRE.cards[cand];
-      if (
-        info &&
-        inColor(cand) &&
+    // 自色除去は、環境平均GIH以上のものだけを「実質的な場面」として数える。
+    // 流した場面だけでなく、提示された場面と取った場面も数え、除去不足の
+    // 主因（提示の少なさ／流した判断）を切り分ける分母にする。
+    const isOwnRemoval = (name: string) => {
+      const info = PRE.cards[name];
+      return (
+        info !== undefined &&
+        inColor(name) &&
         info.roles.some((r) => REMOVAL_ROLES.has(r)) &&
-        gih(cand) >= FORMAT_MEAN_GIH
-      ) {
+        gih(name) >= FORMAT_MEAN_GIH
+      );
+    };
+    const takenIsOwnRemoval = isOwnRemoval(taken);
+    let passedHasOwnRemoval = false;
+    for (const cand of passed) {
+      if (isOwnRemoval(cand)) {
+        passedHasOwnRemoval = true;
         passedOwnRemoval.push({ label, taken, name: cand, gih: gih(cand) });
       }
     }
+    if (takenIsOwnRemoval) removalTakenScenes += 1;
+    if (takenIsOwnRemoval || passedHasOwnRemoval) removalOfferScenes += 1;
     if (BASIC_LANDS.has(taken) || !passed.length) continue;
     const best = passed.reduce((a, b) => (gih(b) > gih(a) ? b : a));
     const reasons: string[] = [];
@@ -604,13 +620,15 @@ export function analyzePicks(text: string, pair: string, deckRemovalShort: boole
     advice.push(
       `パック内GIH1位を${packTop}/${comparable}回、自色（${pair || "色不明"}）内1位を${inColorTop}/${inColorComparable}回取っています（全${total}ピック中、比較可能${comparable}・自色内比較可能${inColorComparable}）。`,
     );
-    const removalHead = `自色除去（環境平均GIH${fmt1(FORMAT_MEAN_GIH * 100)}%以上）を流した場面は${scenes}件です。`;
-    if (deckRemovalShort && scenes <= 3) {
+    const removalHead = `自色除去（環境平均GIH${fmt1(FORMAT_MEAN_GIH * 100)}%以上）は${removalOfferScenes}場面で提示され、取ったのは${removalTakenScenes}場面、流したのは${scenes}場面です。`;
+    if (deckRemovalShort && scenes >= 4) {
+      advice.push(`${removalHead}提示はあったのに取る機会を複数逃しています。次回は自色除去の優先度を上げてください。`);
+    } else if (deckRemovalShort && removalOfferScenes - removalTakenScenes <= 2) {
       advice.push(
         `${removalHead}デッキの除去不足は、除去を流し続けたというより提示自体が少なかった可能性が高いです。`,
       );
-    } else if (scenes >= 4) {
-      advice.push(`${removalHead}除去を取る機会を複数逃しています。次回は自色除去の優先度を上げてください。`);
+    } else if (deckRemovalShort && scenes >= 2) {
+      advice.push(`${removalHead}提示の少なさと、流した判断の両方が除去不足に効いています。`);
     } else {
       advice.push(removalHead);
     }
@@ -641,6 +659,8 @@ export function analyzePicks(text: string, pair: string, deckRemovalShort: boole
     flags,
     passedOwnRemoval,
     passedOwnRemovalScenes: scenes,
+    removalOfferScenes,
+    removalTakenScenes,
     advice,
   };
 }
@@ -717,7 +737,7 @@ export function buildPacket(a: Analysis): string {
     pickHead.push(
       `パック内GIH1位 ${pk.packTop}/${pk.comparable}、自色（${a.pair}）内1位 ${pk.inColorTop}/${pk.inColorComparable}（全${pk.total}ピック中、比較可能${pk.comparable}・自色内比較可能${pk.inColorComparable}）`,
     );
-    pickRemovalLineShort = `自色除去（環境平均GIH${fmt1(FORMAT_MEAN_GIH * 100)}%以上）を流した場面 ${pk.passedOwnRemovalScenes}件`;
+    pickRemovalLineShort = `自色除去（環境平均GIH${fmt1(FORMAT_MEAN_GIH * 100)}%以上）の提示 ${pk.removalOfferScenes}場面（取った${pk.removalTakenScenes}・流した${pk.passedOwnRemovalScenes}）`;
     pickHead.push(
       pickRemovalLineShort +
         (pk.passedOwnRemoval.length
@@ -875,4 +895,26 @@ export function buildPacket(a: Analysis): string {
     packet = body ? `${body}\n${marker}` : marker;
   }
   return packet;
+}
+
+// ---- 非同期リクエストの最新性ガード ----
+// 判定リクエストの完了順序が前後しても、古い対象（別デッキ・別ドラフト）の
+// 結果が現在の画面を上書きしないための仕組み。リクエスト開始時に通し番号を
+// 採番し、完了時に「現在の通し番号と一致する場合だけ」画面へ反映する。
+// 対象の切り替え時は invalidate() で進行中リクエストを無効化する。
+export interface LatestRequestGuard {
+  begin: () => number;
+  invalidate: () => void;
+  isCurrent: (seq: number) => boolean;
+}
+
+export function createLatestRequestGuard(): LatestRequestGuard {
+  let seq = 0;
+  return {
+    begin: () => ++seq,
+    invalidate: () => {
+      seq += 1;
+    },
+    isCurrent: (s: number) => s === seq,
+  };
 }

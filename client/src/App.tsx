@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react";
+import { useMemo, useRef, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { SafeAreaTopScrim } from "@hatch/space-sdk/client";
 import { actionFields } from "@hatch/space-sdk/fields" with { type: "macro" };
@@ -7,6 +7,7 @@ import { api, type ApiResponse } from "./api";
 import {
 analyze,
 buildPacket,
+createLatestRequestGuard,
 dispName,
 fmt0,
 fmt1,
@@ -103,7 +104,6 @@ function deckSectionLines(f: FetchedDraft | null, selected: number): string[] {
 
 function CreateTab({ onSaved }: { onSaved: () => void }) {
   const queryClient = useQueryClient();
-  const [deckText, setDeckText] = useState("");
   const [record, setRecord] = useState("");
   const [picklogText, setPicklogText] = useState("");
   const [draftUrl, setDraftUrl] = useState("");
@@ -112,29 +112,67 @@ function CreateTab({ onSaved }: { onSaved: () => void }) {
   const [fetched, setFetched] = useState<FetchedDraft | null>(null);
   const [selectedDeck, setSelectedDeck] = useState(-1);
   const [result, setResult] = useState<Analysis | null>(null);
-  const [notice, setNotice] = useState("");
+  const [judgeResult, setJudgeResult] = useState<{
+    judgment: string;
+    pickReview: string;
+    cached: boolean;
+  } | null>(null);
+  const [judgeError, setJudgeError] = useState("");
+  // 判定リクエストの最新性ガード。デッキ切り替えや別ドラフト取得の後に
+  // 古いリクエストが遅れて完了しても、現在の表示を上書きしないために使う。
+  const judgeGuardRef = useRef(createLatestRequestGuard());
 
-  const save = useMutation({
-    mutationFn: () => {
-      const a = analyze(deckText, record.trim(), picklogText, deckSectionLines(fetched, selectedDeck));
-      return api.saveReview({
-        deckText,
-        record,
-        picklogText,
-        pickFlags: a.picklogFlags.join("\n"),
-        deckIndex: fetched?.ok ? selectedDeck : -1,
-        deckSummary: fetched?.ok ? fetched.summaryLines.join("\n") : "",
-        diffSummary: fetched?.ok ? fetched.diffLines.join("\n") : "",
+  // 自動判定: 分析のたびに呼ぶが、生成はドラフト＋デッキごとに1回だけ。
+  // 保存済みの判定がある場合はそれが返る（再判定は force のときだけ）。
+  const judge = useMutation({
+    mutationFn: (vars: {
+      f: FetchedDraft;
+      deckIndex: number;
+      analysis: Analysis;
+      force: boolean;
+      seq: number;
+    }) => {
+      const deck = vars.f.decks.find((d) => d.index === vars.deckIndex);
+      return api.judgeDraft({
+        draftId: vars.f.draftId,
+        deckIndex: vars.deckIndex,
+        packet: buildPacket(vars.analysis),
+        deckText: deck?.deckText ?? "",
+        record: vars.f.record,
+        picklogText: vars.f.picklogText,
+        pickFlags: vars.analysis.picklogFlags.join("\n"),
+        deckSummary: vars.f.summaryLines.join("\n"),
+        diffSummary: vars.f.diffLines.join("\n"),
         reviewDate: todayJst(),
+        force: vars.force,
       });
     },
-    onSuccess: () => {
+    onSuccess: (r, vars) => {
+      // 現在表示中の対象に対する最新リクエストの場合だけ画面へ反映する。
+      if (!judgeGuardRef.current.isCurrent(vars.seq)) return;
+      if (!r.ok) {
+        setJudgeError(r.error);
+        return;
+      }
+      setJudgeError("");
+      setJudgeResult({ judgment: r.judgment, pickReview: r.pickReview, cached: r.cached });
       void queryClient.invalidateQueries({ queryKey: ["reviews"] });
-      setNotice("履歴に保存しました。");
-      onSaved();
     },
-    onError: (e) => setNotice(`保存できませんでした: ${e instanceof Error ? e.message : String(e)}`),
+    onError: (e, vars) => {
+      if (!judgeGuardRef.current.isCurrent(vars.seq)) return;
+      setJudgeError(`判定できませんでした: ${e instanceof Error ? e.message : String(e)}`);
+    },
   });
+
+  const startJudge = (vars: {
+    f: FetchedDraft;
+    deckIndex: number;
+    analysis: Analysis;
+    force: boolean;
+  }) => {
+    const seq = judgeGuardRef.current.begin();
+    judge.mutate({ ...vars, seq });
+  };
 
   const fetchDraft = useMutation({
     mutationFn: () => api.fetchDraft({ url: draftUrl.trim() }),
@@ -149,10 +187,13 @@ function CreateTab({ onSaved }: { onSaved: () => void }) {
       setSelectedDeck(r.mainDeckIndex);
       const main = r.decks.find((d) => d.index === r.mainDeckIndex) ?? r.decks[0];
       const text = main?.deckText ?? "";
-      setDeckText(text);
       setRecord(r.record);
       setPicklogText(r.picklogText);
-      setResult(analyze(text, r.record, r.picklogText, deckSectionLines(r, r.mainDeckIndex)));
+      const analysis = analyze(text, r.record, r.picklogText, deckSectionLines(r, r.mainDeckIndex));
+      setResult(analysis);
+      setJudgeResult(null);
+      setJudgeError("");
+      startJudge({ f: r, deckIndex: r.mainDeckIndex, analysis, force: false });
       setFetchNotice(
         (r.cached
           ? "キャッシュから読み込みました（17Landsへ再取得していません）。"
@@ -173,10 +214,16 @@ function CreateTab({ onSaved }: { onSaved: () => void }) {
     const deck = fetched.decks.find((d) => d.index === index);
     if (!deck) return;
     setSelectedDeck(index);
-    setDeckText(deck.deckText);
-    setResult(
-      analyze(deck.deckText, record.trim(), picklogText, deckSectionLines(fetched, index)),
+    const analysis = analyze(
+      deck.deckText,
+      record.trim(),
+      picklogText,
+      deckSectionLines(fetched, index),
     );
+    setResult(analysis);
+    setJudgeResult(null);
+    setJudgeError("");
+    startJudge({ f: fetched, deckIndex: index, analysis, force: false });
   };
 
   return (
@@ -283,25 +330,75 @@ function CreateTab({ onSaved }: { onSaved: () => void }) {
         </div>
       )}
 
-      {notice && (
-        <p role="status" className="mt-2 text-sm text-[var(--dim)]">
-          {notice}
-        </p>
-      )}
-
       {result && (
         <div className="mt-6">
           <AnalysisView analysis={result} />
+          <div className="mt-6">
+            <h2 className="text-base font-bold">判定文（自動）</h2>
+            {judge.isPending && (
+              <p role="status" className="mt-2 text-sm text-[var(--dim)]">
+                判定中です。少しお待ちください…
+              </p>
+            )}
+            {judgeError && (
+              <div className="mt-2">
+                <p role="alert" className="rounded-[var(--radius)] border border-[var(--danger)] px-3 py-2 text-sm text-[var(--danger)]">
+                  {judgeError}
+                </p>
+                {fetched?.ok && (
+                  <button
+                    type="button"
+                    disabled={judge.isPending}
+                    onClick={() =>
+                      startJudge({ f: fetched, deckIndex: selectedDeck, analysis: result, force: false })
+                    }
+                    className="mt-2 min-h-11 rounded-[var(--radius)] border border-[var(--accent)] px-4 py-2 text-sm font-bold text-[var(--accent)] disabled:opacity-50"
+                  >
+                    判定を再試行
+                  </button>
+                )}
+              </div>
+            )}
+            {judgeResult && (
+              <div className="mt-2">
+                <p className="text-xs text-[var(--dim)]">
+                  {judgeResult.cached
+                    ? "保存済みの判定です（再生成していません）。履歴にも保存されています。"
+                    : "判定を生成し、履歴に保存しました。"}
+                </p>
+                <pre className="mt-2 overflow-x-auto rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] p-3 text-sm leading-relaxed whitespace-pre-wrap">
+                  {judgeResult.judgment}
+                </pre>
+                <h3 className="mt-4 text-sm font-bold">ピックレビュー（自動）</h3>
+                <pre className="mt-2 overflow-x-auto rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] p-3 text-sm leading-relaxed whitespace-pre-wrap">
+                  {judgeResult.pickReview}
+                </pre>
+                <div className="mt-3 flex flex-wrap gap-2">
+                  <button
+                    type="button"
+                    onClick={onSaved}
+                    className="min-h-11 rounded-[var(--radius)] border border-[var(--accent)] px-4 py-2 text-sm font-bold text-[var(--accent)]"
+                  >
+                    履歴で開く
+                  </button>
+                  {fetched?.ok && (
+                    <button
+                      type="button"
+                      disabled={judge.isPending}
+                      onClick={() =>
+                        startJudge({ f: fetched, deckIndex: selectedDeck, analysis: result, force: true })
+                      }
+                      className="min-h-11 rounded-[var(--radius)] border border-[var(--border)] px-4 py-2 text-sm font-bold text-[var(--dim)] disabled:opacity-50"
+                    >
+                      再判定する
+                    </button>
+                  )}
+                </div>
+              </div>
+            )}
+          </div>
           <div className="mt-6 grid gap-3">
             <CopyPacketButton analysis={result} />
-            <button
-              type="button"
-              disabled={save.isPending}
-              onClick={() => save.mutate()}
-              className="min-h-12 rounded-[var(--radius)] border border-[var(--accent)] px-4 py-3 text-base font-bold text-[var(--accent)] disabled:opacity-50"
-            >
-              {save.isPending ? "保存中…" : "履歴に保存"}
-            </button>
           </div>
         </div>
       )}
@@ -497,6 +594,9 @@ function PickSection({ analysis: a }: { analysis: Analysis }) {
           <h3 className="mt-4 text-sm font-bold">
             流した自色除去（環境平均GIH{fmt1(FORMAT_MEAN_GIH * 100)}%以上）
           </h3>
+          <p className="mt-1 text-sm text-[var(--dim)]">
+            提示 {pk.removalOfferScenes}場面（取った{pk.removalTakenScenes}・流した{pk.passedOwnRemovalScenes}）
+          </p>
           {pk.passedOwnRemoval.length ? (
             <ul className="mt-1 space-y-1 text-sm">
               {pk.passedOwnRemoval.map((x) => (

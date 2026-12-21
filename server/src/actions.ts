@@ -3,7 +3,7 @@
 // 403・429では即停止）と、レビュー履歴の保存・取得を担う。
 // アカウント系IDと試合中の詳細は保存も返却もしない。
 import { defineAction, z, type ActionsModule, type Ctx } from "@hatch/space-sdk";
-import { and, desc, eq, isNull } from "drizzle-orm";
+import { and, desc, eq, isNull, sql } from "drizzle-orm";
 import * as schema from "./schema";
 import { SEED_PICK_FLAGS, SEED_PICK_REVIEW, SEED_PICKLOG } from "./seedPick";
 
@@ -716,6 +716,375 @@ function loadDraftBundleShared(ctx: Ctx, draftId: string): Promise<LoadResult> {
   return p;
 }
 
+// 自動判定: 判定パケットから判定文とピックレビューを生成する。
+// ドラフト＋デッキごとに1回だけ生成して保存し、同じURLの再入力では
+// 保存済みの判定を返す（再生成は force のときだけ）。
+const judgeOutputSchema = z.object({
+  judgment: z.string().min(100),
+  pickReview: z.string().min(100),
+});
+
+const judgeResponse = z.object({
+  ok: z.boolean(),
+  judgment: z.string(),
+  pickReview: z.string(),
+  cached: z.boolean(),
+  reviewId: z.number(),
+  error: z.string(),
+});
+type JudgeResult = z.infer<typeof judgeResponse>;
+
+const JUDGE_SYSTEM = `あなたはMTGリミテッド（ドラフト）のデッキレビュー担当です。与えられる判定パケットの数値と事実だけに基づいて判定してください。パケットに無いカード性能や数値を創作しないこと。カード名はパケット中の日本語名を使うこと。GIH差3pp未満は誤差の範囲として断定せず、サンプル数の小さい数値にはその旨を添えること。
+
+judgment（判定文）は次の構成で書くこと:
+- 総合評価: レター評価（A/B/C/D帯）と一文の要約
+- 項目別評価: カードパワー／カーブ／インタラクション／シナジー／マナ／フィニッシャー。各項目に評価と根拠（パケットの数値とトロフィー中央値との差）
+- 勝敗の切り分け: 構築の問題か、ピックの問題か、運か。複数デッキ使用時はデッキごとの戦績にも触れる
+- 組み直し案: サイドボードとの具体的な入替をカード名で示す。スプラッシュの是非はマナ源の数で判断する
+- 次回への持ち帰り: 次のドラフトで使える具体的なピック基準を3点まで
+
+pickReview（ピックレビュー）は次の構成で書くこと:
+- 結論: 除去不足などの主因が「提示の少なさ」か「流した判断」かを、除去の提示場面数（取った場面・流した場面）を分母にして切り分ける。旗の件数だけで主因を断定しない
+- 本当の失点: 旗立てピックを中心に、GIH差の大きいものから
+- 次回基準: 数値で示せる基準（2マナ生物の枚数、除去の目安、トリックの扱い、スプラッシュの条件）
+
+どちらも日本語で、簡潔に書くこと。`;
+
+export function packetHashOf(packet: string): string {
+  let h = 0x811c9dc5;
+  for (let i = 0; i < packet.length; i++) {
+    h ^= packet.charCodeAt(i);
+    h = Math.imul(h, 0x01000193);
+  }
+  // 32bitハッシュ単独では衝突の余地があるため、長さも併せて材料の同一性を見る。
+  return `${(h >>> 0).toString(16).padStart(8, "0")}-${packet.length}`;
+}
+
+interface JudgeArgs {
+  draftId: string;
+  deckIndex: number;
+  packet: string;
+  deckText: string;
+  record: string;
+  picklogText: string;
+  pickFlags: string;
+  deckSummary: string;
+  diffSummary: string;
+  reviewDate: string;
+  force: boolean;
+}
+
+// 判定を履歴へ自動保存する。同じドラフト＋デッキの履歴が1件だけになることは、
+// reviews の部分一意インデックス（draft_id <> ''）がDB側で保証する。
+// 保存は「judgments の現在の世代（generation と完了時刻）が、保存対象の判定の
+// 世代と一致する場合だけ」行う。この条件はUPSERT文自体のWHEREに含めるため、
+// 確認と書き込みの間に別ワーカーが新しい判定を確定させても、古い世代の
+// 内容で履歴を上書きすることはない（1文で原子的に判定される）。
+// 世代が進んでいて書けなかった場合は null を返し、呼び出し側は最新を読み直す。
+async function syncReviewForJudgment(
+  ctx: Ctx,
+  args: JudgeArgs,
+  judgment: string,
+  pickReview: string,
+  generation: number,
+  completedAt: Date,
+): Promise<number | null> {
+  const db = ctx.db<typeof schema>();
+  const completedAtMs = completedAt.getTime();
+  const guard = sql`EXISTS (SELECT 1 FROM judgments WHERE draft_id = ${args.draftId} AND deck_index = ${args.deckIndex} AND generation = ${generation} AND created_at = ${completedAtMs})`;
+  const res = await db.run(sql`
+    INSERT INTO reviews (draft_id, deck_index, review_date, record, deck_text, judgment, pick_review, picklog_text, pick_flags, deck_summary, diff_summary, created_at)
+    SELECT ${args.draftId}, ${args.deckIndex}, ${args.reviewDate}, ${args.record}, ${args.deckText}, ${judgment}, ${pickReview}, ${args.picklogText}, ${args.pickFlags}, ${args.deckSummary}, ${args.diffSummary}, ${Date.now()}
+    WHERE ${guard}
+    ON CONFLICT (draft_id, deck_index) WHERE draft_id <> '' DO UPDATE SET
+      review_date = excluded.review_date,
+      record = excluded.record,
+      deck_text = excluded.deck_text,
+      judgment = excluded.judgment,
+      pick_review = excluded.pick_review,
+      picklog_text = excluded.picklog_text,
+      pick_flags = excluded.pick_flags,
+      deck_summary = excluded.deck_summary,
+      diff_summary = excluded.diff_summary
+    WHERE ${guard}
+  `);
+  // db.run() の戻り値は libsql の ResultSet で、rowsAffected に
+  // INSERT/UPDATE で影響を受けた行数が入る（型定義と実DBで確認済み）。
+  // 世代条件が不成立なら0件になり、その場合は書けていない。
+  if (res.rowsAffected === 0) return null;
+  const [row] = await db
+    .select({ id: schema.reviews.id })
+    .from(schema.reviews)
+    .where(
+      and(eq(schema.reviews.draftId, args.draftId), eq(schema.reviews.deckIndex, args.deckIndex)),
+    )
+    .limit(1);
+  if (!row) throw new Error("履歴の保存に失敗しました");
+  return row.id;
+}
+
+// 生成の排他はDB側の主張（judgments.state）で行う。複数ワーカーから同時に
+// 呼ばれても、主張を取れた1つだけが推論を実行する。主張が古くなった
+// （生成側が落ちた等）場合は引き継ぐ。待つ側は生成完了まで待って保存済みを返す。
+const CLAIM_TTL_MS = 5 * 60 * 1000;
+// 推論のタイムアウト（180秒）より長く待つ。短いと、生成側が正常に終わる直前に
+// 待つ側だけが先に諦めてしまう。
+const WAIT_DEADLINE_MS = 200 * 1000;
+
+type JudgmentRow = typeof schema.judgments.$inferSelect;
+
+async function readJudgment(
+  ctx: Ctx,
+  draftId: string,
+  deckIndex: number,
+): Promise<JudgmentRow | undefined> {
+  const db = ctx.db<typeof schema>();
+  const rows = await db
+    .select()
+    .from(schema.judgments)
+    .where(
+      and(eq(schema.judgments.draftId, draftId), eq(schema.judgments.deckIndex, deckIndex)),
+    );
+  return rows[0];
+}
+
+// 主張を取る。取れたら { claimTime, hadJudgment, priorCreatedAt, priorGeneration } を返し、取れなければ null。
+// hadJudgment は、主張前に生成済みの判定があったか（失敗時の復旧方法が変わる）。
+// priorCreatedAt は主張前の行の時刻で、失敗時に「判定の完了時刻」へ戻すために使う。
+// priorGeneration は主張前の生成通し番号で、完了時に +1 して新しい生成を識別する。
+async function tryClaimJudgment(
+  ctx: Ctx,
+  args: JudgeArgs,
+  row: JudgmentRow | undefined,
+): Promise<{
+  claimTime: Date;
+  hadJudgment: boolean;
+  priorCreatedAt: Date | null;
+  priorGeneration: number;
+} | null> {
+  const db = ctx.db<typeof schema>();
+  const claimTime = new Date();
+  if (!row) {
+    const inserted = await db
+      .insert(schema.judgments)
+      .values({
+        draftId: args.draftId,
+        deckIndex: args.deckIndex,
+        state: "generating",
+        generation: 0,
+        packetHash: packetHashOf(args.packet),
+        judgment: "",
+        pickReview: "",
+        createdAt: claimTime,
+      })
+      .onConflictDoNothing()
+      .returning();
+    return inserted.length > 0
+      ? { claimTime, hadJudgment: false, priorCreatedAt: null, priorGeneration: 0 }
+      : null;
+  }
+  const staleGenerating =
+    row.state === "generating" && Date.now() - row.createdAt.getTime() > CLAIM_TTL_MS;
+  if (row.state !== "done" && !staleGenerating) return null;
+  // 読み取った状態・時刻と一致する場合だけ主張へ移す（条件付き更新）。
+  const updated = await db
+    .update(schema.judgments)
+    .set({ state: "generating", createdAt: claimTime })
+    .where(
+      and(
+        eq(schema.judgments.draftId, args.draftId),
+        eq(schema.judgments.deckIndex, args.deckIndex),
+        eq(schema.judgments.state, row.state),
+        eq(schema.judgments.createdAt, row.createdAt),
+      ),
+    )
+    .returning();
+  return updated.length > 0
+    ? {
+        claimTime,
+        hadJudgment: row.judgment !== "",
+        priorCreatedAt: row.createdAt,
+        priorGeneration: row.generation,
+      }
+    : null;
+}
+
+async function runJudge(ctx: Ctx, args: JudgeArgs): Promise<JudgeResult> {
+  const fail = (error: string): JudgeResult => ({
+    ok: false,
+    judgment: "",
+    pickReview: "",
+    cached: false,
+    reviewId: 0,
+    error,
+  });
+  const db = ctx.db<typeof schema>();
+  const deadline = Date.now() + WAIT_DEADLINE_MS;
+  const packetHash = packetHashOf(args.packet);
+  // force の受け入れ判定の基準: 最初に読んだ時点の生成通し番号（generation）。
+  // 判定文の内容で比べると、再生成結果が前回と同文の場合に完了を認識できない。
+  // 時刻で比べると、同じミリ秒の完了や失敗時の復旧を誤認する。生成ごとに
+  // 増える通し番号なら、内容や時刻によらず「開始後に完了した生成」を識別できる。
+  let baselineGeneration: number | null | undefined;
+  while (true) {
+    const row = await readJudgment(ctx, args.draftId, args.deckIndex);
+    if (baselineGeneration === undefined) {
+      baselineGeneration = row ? row.generation : null;
+    }
+    // 保存済み判定を返してよいのは、材料（パケット）が同じ場合だけ。
+    // 進行中イベントの戦績確定やデータ更新でパケットが変われば作り直す。
+    // force の場合は、この呼び出しの開始後に完了した生成だけを受け入れる
+    // （同時forceで待つ側が、相手の再生成を受け取って二重生成を避けるため。
+    // 相手の生成が失敗して旧判定が復旧した場合は通し番号が変わらないので
+    // 受け入れず、自分で生成する）。
+    const forceSatisfied =
+      !args.force ||
+      baselineGeneration === null ||
+      (row !== undefined && row.generation !== baselineGeneration);
+    const acceptable =
+      row && row.state === "done" && row.judgment && row.packetHash === packetHash && forceSatisfied;
+    if (acceptable) {
+      const reviewId = await syncReviewForJudgment(
+        ctx,
+        args,
+        row.judgment,
+        row.pickReview,
+        row.generation,
+        row.createdAt,
+      );
+      if (reviewId === null) {
+        // 読み取り後に別ワーカーが新しい判定を確定させた。古い内容を返さず、
+        // 最新の状態を読み直してそちらに従う。
+        if (Date.now() > deadline) {
+          return fail("判定中です。少し待ってから再試行してください。");
+        }
+        continue;
+      }
+      return {
+        ok: true,
+        judgment: row.judgment,
+        pickReview: row.pickReview,
+        cached: true,
+        reviewId,
+        error: "",
+      };
+    }
+    const claim = await tryClaimJudgment(ctx, args, row);
+    if (claim) {
+      let out: z.infer<typeof judgeOutputSchema>;
+      try {
+        out = await ctx.inference.complete(args.packet, {
+          schema: judgeOutputSchema,
+          system: JUDGE_SYSTEM,
+          timeout_secs: 180,
+        });
+      } catch {
+        // 主張を解放する。生成済みの判定があった場合はそれを残す。
+        if (claim.hadJudgment) {
+          await db
+            .update(schema.judgments)
+            .set({ state: "done", createdAt: claim.priorCreatedAt ?? claim.claimTime })
+            .where(
+              and(
+                eq(schema.judgments.draftId, args.draftId),
+                eq(schema.judgments.deckIndex, args.deckIndex),
+                eq(schema.judgments.state, "generating"),
+                eq(schema.judgments.createdAt, claim.claimTime),
+              ),
+            );
+        } else {
+          await db
+            .delete(schema.judgments)
+            .where(
+              and(
+                eq(schema.judgments.draftId, args.draftId),
+                eq(schema.judgments.deckIndex, args.deckIndex),
+                eq(schema.judgments.state, "generating"),
+                eq(schema.judgments.createdAt, claim.claimTime),
+              ),
+            );
+        }
+        return fail("判定の生成に失敗しました。時間を置いて再試行してください。");
+      }
+      const completedAt = new Date();
+      const completed = await db
+        .update(schema.judgments)
+        .set({
+          state: "done",
+          generation: claim.priorGeneration + 1,
+          packetHash,
+          judgment: out.judgment,
+          pickReview: out.pickReview,
+          createdAt: completedAt,
+        })
+        .where(
+          and(
+            eq(schema.judgments.draftId, args.draftId),
+            eq(schema.judgments.deckIndex, args.deckIndex),
+            eq(schema.judgments.state, "generating"),
+            eq(schema.judgments.createdAt, claim.claimTime),
+          ),
+        )
+        .returning();
+      if (completed.length === 0) {
+        // 生成中に主張が引き継がれていた。自分の生成結果で上書きせず、
+        // 保存済みの状態を読み直してそちらに従う。
+        if (Date.now() > deadline) {
+          return fail("判定中です。少し待ってから再試行してください。");
+        }
+        continue;
+      }
+      const reviewId = await syncReviewForJudgment(
+        ctx,
+        args,
+        out.judgment,
+        out.pickReview,
+        claim.priorGeneration + 1,
+        completedAt,
+      );
+      if (reviewId === null) {
+        // 確定後に別ワーカーがさらに新しい判定を確定させた。履歴は新しい
+        // 世代に揃っているため、自分の結果で上書きせず最新を読み直す。
+        if (Date.now() > deadline) {
+          return fail("判定中です。少し待ってから再試行してください。");
+        }
+        continue;
+      }
+      ctx.invalidateQueries();
+      return {
+        ok: true,
+        judgment: out.judgment,
+        pickReview: out.pickReview,
+        cached: false,
+        reviewId,
+        error: "",
+      };
+    }
+    // 別ワーカーが生成中。完了を待って保存済みの判定を返す。
+    if (Date.now() > deadline) {
+      return fail("判定中です。少し待ってから再試行してください。");
+    }
+    await new Promise((r) => setTimeout(r, 1000));
+  }
+}
+
+// 同一プロセス内の同時判定は1回にまとめる高速経路。複数ワーカー間の排他は
+// 上のDB主張が担い、このMapはプロセス内に限られる。
+const inFlightJudges = new Map<string, Promise<JudgeResult>>();
+
+function judgeShared(ctx: Ctx, args: JudgeArgs): Promise<JudgeResult> {
+  // force の有無と材料（パケット）が違う呼び出しは相乗りさせない。
+  // 相乗りすると、別パケットの再判定が生成中の判定に吸収されて消えるため。
+  const key = `${args.draftId}:${args.deckIndex}:${args.force ? "force" : "auto"}:${packetHashOf(args.packet)}`;
+  const existing = inFlightJudges.get(key);
+  if (existing) return existing;
+  const p = runJudge(ctx, args).finally(() => {
+    inFlightJudges.delete(key);
+  });
+  inFlightJudges.set(key, p);
+  return p;
+}
+
 export const Actions = {
   listReviews: defineAction({
     description: "保存済みレビューを新しい順に一覧する（初回は2026-12-20のサンプルを履歴第1号として入れる）。",
@@ -827,6 +1196,28 @@ export const Actions = {
     },
   }),
 
+
+  judgeDraft: defineAction({
+    description:
+      "判定パケットから判定文とピックレビューを自動生成する。ドラフト＋デッキごとに1回だけ生成して保存し、再入力では保存済みの判定を返す。判定は履歴へ自動保存される。",
+    request: z.object({
+      draftId: z.string().min(1).max(100),
+      deckIndex: z.number().int().min(0).max(99),
+      packet: z.string().min(1).max(20000),
+      deckText: z.string().trim().min(1).max(20000),
+      record: z.string().max(50).default(""),
+      picklogText: z.string().max(20000).default(""),
+      pickFlags: z.string().max(5000).default(""),
+      deckSummary: z.string().max(5000).default(""),
+      diffSummary: z.string().max(5000).default(""),
+      reviewDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
+      force: z.boolean().default(false),
+    }),
+    response: judgeResponse,
+    async handler(ctx, args): Promise<JudgeResult> {
+      return judgeShared(ctx, args);
+    },
+  }),
 
   saveReview: defineAction({
     description: "デッキリスト・勝敗・ピックログを新しいレビューとして履歴に保存する。",

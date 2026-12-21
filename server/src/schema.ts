@@ -1,28 +1,66 @@
-import { integer, sqliteTable, text } from "drizzle-orm/sqlite-core";
+import { sql } from "drizzle-orm";
+import { integer, primaryKey, sqliteTable, text, uniqueIndex } from "drizzle-orm/sqlite-core";
 
-export const reviews = sqliteTable("reviews", {
-  id: integer("id").primaryKey({ autoIncrement: true }),
-  deckText: text("deck_text").notNull(),
-  record: text("record").notNull().default(""),
-  picklogText: text("picklog_text").notNull().default(""),
-  // 保存時点のピック旗立て結果（1行1件）。ピックログから再計算もできるが、
-  // データ更新後も当時の旗を残すためレコードに保存する。
-  pickFlags: text("pick_flags").notNull().default(""),
-  // てんこが書いたピックレビュー文（貼り付け保存）。
-  pickReview: text("pick_review").notNull().default(""),
-  judgment: text("judgment").notNull().default(""),
-  // 主対象デッキの deck_index（URL取得時のみ。貼り付け経路は -1）。
-  deckIndex: integer("deck_index").notNull().default(-1),
-  // デッキ使用サマリー（1行1件）。単一デッキ・貼り付け経路では空。
-  deckSummary: text("deck_summary").notNull().default(""),
-  // 差分サマリー＋大幅組み直しフラグ（1行1件）。
-  diffSummary: text("diff_summary").notNull().default(""),
-  // 日付（YYYY-MM-DD）。初期サンプルは実施日、それ以外は保存日。
-  reviewDate: text("review_date").notNull(),
-  createdAt: integer("created_at", { mode: "timestamp_ms" })
-    .notNull()
-    .$defaultFn(() => new Date()),
-});
+export const reviews = sqliteTable(
+  "reviews",
+  {
+    id: integer("id").primaryKey({ autoIncrement: true }),
+    deckText: text("deck_text").notNull(),
+    record: text("record").notNull().default(""),
+    picklogText: text("picklog_text").notNull().default(""),
+    // 保存時点のピック旗立て結果（1行1件）。ピックログから再計算もできるが、
+    // データ更新後も当時の旗を残すためレコードに保存する。
+    pickFlags: text("pick_flags").notNull().default(""),
+    // てんこが書いたピックレビュー文（貼り付け保存）。
+    pickReview: text("pick_review").notNull().default(""),
+    judgment: text("judgment").notNull().default(""),
+    // 主対象デッキの deck_index（URL取得時のみ。貼り付け経路は -1）。
+    deckIndex: integer("deck_index").notNull().default(-1),
+    // 取得元ドラフトの draft_id（URL取得時のみ。自動保存の重複防止に使う）。
+    draftId: text("draft_id").notNull().default(""),
+    // デッキ使用サマリー（1行1件）。単一デッキ・貼り付け経路では空。
+    deckSummary: text("deck_summary").notNull().default(""),
+    // 差分サマリー＋大幅組み直しフラグ（1行1件）。
+    diffSummary: text("diff_summary").notNull().default(""),
+    // 日付（YYYY-MM-DD）。初期サンプルは実施日、それ以外は保存日。
+    reviewDate: text("review_date").notNull(),
+    createdAt: integer("created_at", { mode: "timestamp_ms" })
+      .notNull()
+      .$defaultFn(() => new Date()),
+  },
+  (t) => [
+    // 自動保存の履歴はドラフト＋デッキごとに1件だけ（DB側でも保証する）。
+    // 旧履歴・手動保存は draft_id = '' のため対象外。
+    uniqueIndex("reviews_draft_deck_unique")
+      .on(t.draftId, t.deckIndex)
+      .where(sql`${t.draftId} <> ''`),
+  ],
+);
+
+// 自動判定の保存先。ドラフト＋デッキごとに1件だけ保持し、同じURLを
+// 貼り直しても再生成しない（再判定は明示操作のときだけ）。
+export const judgments = sqliteTable(
+  "judgments",
+  {
+    draftId: text("draft_id").notNull(),
+    deckIndex: integer("deck_index").notNull(),
+    // 生成の排他状態。'generating' は生成中（created_at が取得時刻）、'done' は生成済み。
+    // 複数ワーカー間でも推論を1回に保つためのDB側の主張に使う。
+    state: text("state").notNull().default("done"),
+    // 生成の通し番号。生成が完了するたびに増える。判定文の内容ではなく
+    // この値で「呼び出し開始後に別ワーカーが生成を完了したか」を識別する
+    // （再生成結果が前回と同文でも完了を認識できるため）。
+    generation: integer("generation").notNull().default(0),
+    // 判定時点のパケットのハッシュ（参照用。再生成の条件には使わない）。
+    packetHash: text("packet_hash").notNull().default(""),
+    judgment: text("judgment").notNull().default(""),
+    pickReview: text("pick_review").notNull().default(""),
+    createdAt: integer("created_at", { mode: "timestamp_ms" })
+      .notNull()
+      .$defaultFn(() => new Date()),
+  },
+  (t) => [primaryKey({ columns: [t.draftId, t.deckIndex] })],
+);
 
 // 初期サンプルを一度だけ入れるための印。削除しても復活しない。
 export const meta = sqliteTable("meta", {

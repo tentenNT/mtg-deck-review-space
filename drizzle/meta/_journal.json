@@ -36,6 +36,13 @@
       "when": 1797828100040,
       "tag": "0005_add_deck_usage_and_fetch_bundle_cache",
       "breakpoints": true
+    },
+    {
+      "idx": 5,
+      "version": "6",
+      "when": 1797847000000,
+      "tag": "0006_add_judgments_and_review_draft_id",
+      "breakpoints": true
     }
   ]
 }
