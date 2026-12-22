@@ -441,6 +441,17 @@ export function demandColorsOf(
   return chosenHalf(cost, manaSources, {}).requiredColors;
 }
 
+// 実際に唱えられるかの判定。分類上どの色に数えるか（castDemandOf）とは
+// 分離する。混色シンボルは両色に分けて支払えるため、分類用に選んだ色の
+// ピップ数をそのまま支払い可能性の判定に流用しない。
+export function castableOf(
+  cost: string | null | undefined,
+  manaSources: Record<string, number>,
+): boolean {
+  if (!cost) return true;
+  return chosenHalf(cost, manaSources, {}).castable;
+}
+
 export function analyze(
   deckText: string,
   record: string,
@@ -500,7 +511,6 @@ export function analyze(
   // 主色は唱えるのに必要なカード4枚以上、タッチは3枚以下。
   // 表示用カラーと統計参照用の主色ペアは独立に決める。
   const castCounts: Record<string, number> = {};
-  const maxPips: Record<string, number> = {};
   const requiredTotals: Record<string, number> = {};
   for (const [name, n] of spells) {
     for (const c of demandColorsOf(PRE.cards[name]?.cost, manaSources)) {
@@ -516,13 +526,16 @@ export function analyze(
       requiredTotals,
     );
     // 唱えられないカードは色分類から除外する（多色カードの部分タッチ防止）。
-    const castable = Object.entries(demand).every(
-      ([c, pips]) => (manaSources[c] ?? 0) >= pips,
-    );
+    // 支払い可能性は分類用の色選択とは分けて判定する。コスト欠損時は
+    // フォールバックした色の源があるかで判定する。
+    const castable = info?.cost
+      ? castableOf(info.cost, manaSources)
+      : Object.entries(demand).every(
+          ([c, pips]) => (manaSources[c] ?? 0) >= pips,
+        );
     if (!castable) continue;
-    for (const [c, pips] of Object.entries(demand)) {
+    for (const c of Object.keys(demand)) {
       castCounts[c] = (castCounts[c] ?? 0) + n;
-      maxPips[c] = Math.max(maxPips[c] ?? 0, pips);
     }
   }
   const byCountThenColor = (a: string, b: string) =>

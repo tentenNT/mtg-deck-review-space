@@ -540,6 +540,23 @@ describe("analyze: マナ源（#15）", () => {
     expect(a.displayPair).toBe("Gu");
   });
 
+  test("混色シンボルを両色に分けて支払えるカードは分類から消えない", () => {
+    const a = analyze(
+      [
+        "Deck",
+        "3 Common Goal",
+        "1 D'Vana Tendi, Optimistic Ensign",
+        "1 Forest",
+        "1 Island",
+        "8 Mountain",
+      ].join("\n"),
+      "",
+      "",
+    );
+    // 混色2シンボルは緑1・青1で支払える。分類上は緑に数え、緑4枚で主色。
+    expect(a.displayPair).toBe("G");
+  });
+
   test("無色ピップ{C}は汎用マナと区別して源不足を検出する（#15レビュー）", () => {
     const req = manaRequirementsOf("{1}{C}");
     expect(req.required.C).toBe(1);
