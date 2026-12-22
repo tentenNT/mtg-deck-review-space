@@ -586,6 +586,8 @@ describe("analyze: マナ源（#15）", () => {
     const packet = buildPacket(a);
     expect(packet).toContain("非クリーチャー除去：5枚");
     expect(packet).toContain("removal_noncreature");
+    // Munitions Enthusiast の death_ping は保持され、除去には数えない
+    expect(packet).toContain("death_ping");
   });
 
   test("無色ピップ{C}は汎用マナと区別して源不足を検出する（#15レビュー）", () => {

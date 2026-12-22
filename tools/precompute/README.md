@@ -16,7 +16,15 @@ DATASET_DIR=<加工済みparquetのフォルダ> CACHE_DIR=<キャッシュの�
   python3 tools/precompute/precompute.py
 ```
 
-出力先は環境変数 `OUT_PATH` で変えられます。既定は `client/src/assets/precompute.json` です。依存は `pandas`（parquet読み取り）のみです。
+出力先は環境変数 `OUT_PATH` で変えられます。既定は `client/src/assets/precompute.json` です。
+
+依存関係は Python 3.12 系で、`pandas` と parquet 読み取りエンジンの `pyarrow` です（`pandas.read_parquet()` はエンジン無しでは実行できません）。
+
+```bash
+pip install pandas pyarrow
+```
+
+動作確認済みの組み合わせは Python 3.12.3 / pandas 3.1.2 / pyarrow 26.0.1 です。
 
 ## roles の変換規則（`merged_roles()`）
 
