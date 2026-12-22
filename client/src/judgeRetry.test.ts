@@ -51,6 +51,22 @@ describe("withJudgeRetry", () => {
     expect(result.ok).toBe(false);
   });
 
+  test("通信エラー以外の例外は再試行せず即座に投げる", async () => {
+    let calls = 0;
+    await expect(
+      withJudgeRetry(
+        false,
+        async () => {
+          calls += 1;
+          throw new SyntaxError("Unexpected token in JSON");
+        },
+        0,
+        noSleep,
+      ),
+    ).rejects.toThrow("Unexpected token");
+    expect(calls).toBe(1);
+  });
+
   test("通常判定の再試行は最大2回まで", async () => {
     let calls = 0;
     await expect(
