@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { withJudgeRetry } from "./judgeRetry";
+import { isTransportError, withJudgeRetry } from "./judgeRetry";
 
 const noSleep = async () => {};
 
@@ -81,5 +81,20 @@ describe("withJudgeRetry", () => {
       ),
     ).rejects.toThrow("network timeout");
     expect(calls).toBe(3);
+  });
+});
+
+describe("isTransportError", () => {
+  test("混雑応答は通信エラーとして再試行対象", () => {
+    expect(
+      isTransportError(
+        new Error("The app is busy right now. Please try again in a moment."),
+      ),
+    ).toBe(true);
+  });
+
+  test("一般的な再試行案内だけのエラーは再試行対象外", () => {
+    expect(isTransportError(new Error("Invalid request. Please try again"))).toBe(false);
+    expect(isTransportError(new Error("This resource is busy"))).toBe(false);
   });
 });
