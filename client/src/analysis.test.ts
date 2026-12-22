@@ -258,6 +258,46 @@ describe("analyze: 未照合カードがある場合の確率計算（#6）", ()
   });
 });
 
+describe("analyze: マナ源（#15）", () => {
+  test("基本土地でない土地はproduced_manaでマナ源に数えられる（#15）", () => {
+    const a = analyze(
+      [
+        "Deck",
+        "1 Cetacean Ops",
+        "1 Earth, Sector 001",
+        "8 Island",
+        "8 Forest",
+      ].join("\n"),
+      "",
+      "",
+    );
+    expect(a.lands).toBe(17);
+    expect(a.manaSources.U).toBe(9);
+    expect(a.manaSources.G).toBe(9);
+    expect(a.manaPips.U).toBeGreaterThan(0);
+    const packet = buildPacket(a);
+    expect(packet).toContain("マナ源（土地のproduced_mana込み）");
+    expect(packet).toContain("U源9");
+    expect(packet).toContain("G源9");
+  });
+
+  test("スプラッシュ色の源が少ない場合はフラグが立つ（#15）", () => {
+    const a = analyze(
+      ["Deck", "1 Planetary Bombardment", "1 Common Goal", "1 Earth, Sector 001", "9 Mountain", "8 Forest"].join("\n"),
+      "",
+      "",
+    );
+    // Earth, Sector 001はU/G源。青呪文は無いためスプラッシュ不足にはならない。
+    expect(a.flags.some((f) => f.startsWith("スプラッシュ源不足"))).toBe(false);
+    const b = analyze(
+      ["Deck", "1 Cetacean Ops", "1 Planetary Bombardment", "9 Mountain", "8 Forest"].join("\n"),
+      "",
+      "",
+    );
+    expect(b.flags.some((f) => f.startsWith("マナ源なし: U"))).toBe(true);
+  });
+});
+
 describe("buildPacket: 文字数上限の最終保証（#5）", () => {
   test("上限に余裕があるケースでは省略が発生しない", () => {
     const packet = buildPacket(analyze(SAMPLE_DECK, "2勝3敗", ""));

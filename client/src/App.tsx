@@ -442,6 +442,13 @@ function MockTab({ onSaved }: { onSaved: () => void }) {
               {analysis.removal}枚／2マナ生物 {analysis.twoDrop}枚
             </p>
             <p className="mt-1">
+              マナ源:{" "}
+              {["W", "U", "B", "R", "G", "C"]
+                .filter((c) => (analysis.manaSources[c] ?? 0) > 0 || (analysis.manaPips[c] ?? 0) > 0)
+                .map((c) => `${c}源${analysis.manaSources[c] ?? 0}/ピップ${fmt1(analysis.manaPips[c] ?? 0)}`)
+                .join(" ") || "なし"}
+            </p>
+            <p className="mt-1">
               カーブ: {analysis.curve.map(([cmc, n]) => `${cmc}:${n}`).join(" ")}
             </p>
             {analysis.missingCount > 0 && (
@@ -1221,6 +1228,14 @@ export function AnalysisView({ analysis: a }: { analysis: Analysis }) {
         {DATASET} カタログ{CATALOG}
         {a.archetypeWr !== undefined && ` / ${a.pair}勝率${fmt1(a.archetypeWr * 100)}%`}
         {t && ` / トロフィー${t.n}デッキ中央値と比較`}
+      </p>
+
+      <p className="mt-1 text-sm">
+        マナ源（土地のproduced_mana込み）:{" "}
+        {["W", "U", "B", "R", "G", "C"]
+          .filter((c) => (a.manaSources[c] ?? 0) > 0 || (a.manaPips[c] ?? 0) > 0)
+          .map((c) => `${c}源${a.manaSources[c] ?? 0}/ピップ${fmt1(a.manaPips[c] ?? 0)}`)
+          .join(" ") || "なし"}
       </p>
 
       {a.missing.length > 0 && (

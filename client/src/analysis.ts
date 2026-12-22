@@ -14,6 +14,8 @@ export interface CardInfo {
   creature: boolean;
   spacecraft: boolean;
   land: boolean;
+  // Scryfallのproduced_mana（例: "GU"）。土地のマナ源集計に使う。
+  produced_mana: string;
   roles: string[];
   synergy: string[];
   // Scryfall Tagger の oracle タグ原文（roles / synergy の算出元）。
@@ -133,6 +135,10 @@ export interface Analysis {
   spells: number;
   lands: number;
   landNames: Record<string, number>;
+  // 土地の色別マナ源数（基本土地＋produced_mana）。Cは無色源。
+  manaSources: Record<string, number>;
+  // 呪文の色ピップ需要（ハイブリッドは各色0.5として数える）。
+  manaPips: Record<string, number>;
   curve: [number, number][];
   creatures: number;
   removal: number;
@@ -255,6 +261,22 @@ const REMOVAL_ROLES = new Set(["removal", "removal_conditional", "bite"]);
 const TRICK_ROLES = new Set(["trick", "aura_trick"]);
 const DEPENDENT_ROLES = new Set(["trick", "aura_trick", "bite"]);
 
+const MANA_COLORS = ["W", "U", "B", "R", "G", "C"] as const;
+
+// マナコスト文字列から色ピップ需要を数える。ハイブリッド（{W/U}）は
+// どちらの色でも払えるため各色0.5、ファイレクシア（{W/P}）はその色1とする。
+export function manaPipsOf(cost: string): Record<string, number> {
+  const pips: Record<string, number> = {};
+  for (const m of cost.matchAll(/\{([^}]+)\}/g)) {
+    const symbol = m[1] ?? "";
+    const colors = [...symbol].filter((c) => "WUBRG".includes(c));
+    if (!colors.length) continue;
+    const each = symbol.includes("/") && !symbol.includes("/P") ? 1 / colors.length : 1;
+    for (const c of colors) pips[c] = (pips[c] ?? 0) + each;
+  }
+  return pips;
+}
+
 export function analyze(
   deckText: string,
   record: string,
@@ -267,10 +289,15 @@ export function analyze(
   const missing: string[] = [];
   let missingCount = 0;
   const landNames: Record<string, number> = {};
+  const manaSources: Record<string, number> = {};
+  const addSource = (color: string, n: number) => {
+    manaSources[color] = (manaSources[color] ?? 0) + n;
+  };
   for (const [name, n] of main) {
     if (name in BASICS) {
       lands += n;
       landNames[name] = (landNames[name] ?? 0) + n;
+      addSource(BASICS[name] as string, n);
       continue;
     }
     const r = resolve(name);
@@ -283,6 +310,11 @@ export function analyze(
     if (info?.land) {
       lands += n;
       landNames[r] = (landNames[r] ?? 0) + n;
+      // 基本土地でない土地も produced_mana でマナ源として数える（Issue #15）。
+      // 土地サイクリングや土地サーチ等の呪文は、数え方の検討が済むまで含めない。
+      for (const c of info.produced_mana ?? "") {
+        if ("WUBRGC".includes(c)) addSource(c, n);
+      }
     } else {
       spells.push([r, n]);
     }
@@ -317,6 +349,7 @@ export function analyze(
   const curveMap: Record<number, number> = {};
   let gihSum = 0;
   let gihW = 0;
+  const manaPips: Record<string, number> = {};
   const syn: Record<string, number> = {};
   const incl = PRE.inclusion[pair] ?? {};
   const rows: CardRow[] = [];
@@ -339,6 +372,9 @@ export function analyze(
     if ([...roles].some((r) => TRICK_ROLES.has(r))) tricks += n;
     if ([...roles].some((r) => DEPENDENT_ROLES.has(r)) && !info.creature) dependent += n;
     for (const s of info.synergy) syn[s] = (syn[s] ?? 0) + n;
+    for (const [c, p] of Object.entries(manaPipsOf(info.cost))) {
+      manaPips[c] = (manaPips[c] ?? 0) + p * n;
+    }
     gihSum += info.gih * n;
     gihW += n;
     rows.push({
@@ -377,6 +413,15 @@ export function analyze(
       `戦闘強制圧力不足: 序盤生物${earlyCreatures}（中央値${tmpl.early_creatures}）/ 回避${evasion}（中央値${tmpl.evasion}）`,
     );
   if (missing.length) flags.push(`照合不可: ${missing.join(", ")}（${missingCount}枚）`);
+  for (const c of "WUBRG") {
+    const pips = manaPips[c] ?? 0;
+    const sources = manaSources[c] ?? 0;
+    if (pips > 0 && sources === 0) {
+      flags.push(`マナ源なし: ${c}ピップ${fmt1(pips)}に対し${c}源0`);
+    } else if (pips > 0 && !pair.includes(c) && sources <= 2) {
+      flags.push(`スプラッシュ源不足: ${c}ピップ${fmt1(pips)}に対し${c}源${sources}`);
+    }
+  }
 
   const have = new Set(spells.map(([nm]) => nm));
   const staples = Object.entries(incl)
@@ -421,6 +466,8 @@ export function analyze(
     spells: spellCount,
     lands,
     landNames,
+    manaSources,
+    manaPips,
     curve: Object.entries(curveMap)
       .map(([k, v]) => [Number(k), v] as [number, number])
       .sort((a, b) => a[0] - b[0]),
@@ -695,6 +742,12 @@ export function buildPacket(a: Analysis): string {
     `呪文${a.spells} 土地${a.lands}{${landStr}} カーブ` +
       a.curve.map(([k, v]) => `${k}:${v}`).join(","),
   );
+  const sourceStr = MANA_COLORS.filter(
+    (c) => (a.manaSources[c] ?? 0) > 0 || (a.manaPips[c] ?? 0) > 0,
+  )
+    .map((c) => `${c}源${a.manaSources[c] ?? 0}/ピップ${fmt1(a.manaPips[c] ?? 0)}`)
+    .join(" ");
+  L.push(`マナ源（土地のproduced_mana込み） ${sourceStr || "なし"}`);
   L.push(`クリーチャー ${fmtDiff(a.creatures, tmpl?.creatures)}`);
   L.push(`除去(条件付き・バイト含む) ${fmtDiff(a.removal, tmpl?.removal)}`);
   L.push(`トリック ${fmtDiff(a.tricks, tmpl?.tricks)}`);
