@@ -1,7 +1,7 @@
 // analysis.ts の回帰テスト（Issue #3 / #5 / #6）。
 // 実行: bun test
 import { describe, expect, test } from "bun:test";
-import { analyze, analyzePicks, buildPacket, castDemandOf, createLatestRequestGuard, dispName, jaName, manaFlags, manaRequirementsOf } from "./analysis";
+import { analyze, analyzePicks, buildPacket, castDemandOf, createLatestRequestGuard, demandColorsOf, dispName, jaName, manaFlags, manaRequirementsOf } from "./analysis";
 
 const SAMPLE_PICKLOG = `P1P1 取: Munitions Enthusiast
 流: Sela, Tal Shiar Paradox、Conquest Mission、Organic Avulsion Unit、Combadge、Shuttle Ace、Humpback Whales、Obsidian Order Operative、Stray from History、Planetary Bombardment、Reckless Impulse、Astute Terraformer、I'm a Doctor, Not a . . .、Risa
@@ -513,6 +513,9 @@ describe("analyze: マナ源（#15）", () => {
       R: 1,
     });
     expect(castDemandOf("{1}{R} // {2}{G}", "RG", {}, {})).toEqual({});
+    // 唱えられない側の色はタイブレーク集計にも入らない。
+    expect(demandColorsOf("{1}{R} // {2}{G}", { R: 1 })).toEqual(["R"]);
+    expect(demandColorsOf("{1}{R} // {2}{G}", {})).toEqual([]);
     // コスト欠損時のみ colors フォールバックを使う。
     expect(castDemandOf(null, "GU", {}, {})).toEqual({ G: 1, U: 1 });
     expect(castDemandOf("{3}", "", {}, {})).toEqual({});

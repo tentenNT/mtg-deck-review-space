@@ -355,20 +355,12 @@ export function manaAltStr(manaAltPips: Record<string, number>): string {
 //   両側とも唱えられる場合は先の側、どちらも唱えられない場合は空。
 // - コスト情報が欠損している場合だけ colors をフォールバックに使う。
 //   コストがあって必須色要求が無いカードを colors で数え直さない。
-export function castDemandOf(
-  cost: string | null | undefined,
-  colors: string | undefined,
+function halfDemandsOf(
+  cost: string,
   manaSources: Record<string, number>,
   requiredTotals: Record<string, number>,
-): Record<string, number> {
-  if (!cost) {
-    const demand: Record<string, number> = {};
-    for (const c of colors ?? "") {
-      if ("WUBRG".includes(c)) demand[c] = 1;
-    }
-    return demand;
-  }
-  const halves = cost.split("//").map((half) => {
+): Record<string, number>[] {
+  return cost.split("//").map((half) => {
     const req = manaRequirementsOf(half);
     const demand: Record<string, number> = {};
     for (const c of "WUBRG") {
@@ -387,6 +379,14 @@ export function castDemandOf(
     }
     return demand;
   });
+}
+
+function chosenHalfDemand(
+  cost: string,
+  manaSources: Record<string, number>,
+  requiredTotals: Record<string, number>,
+): Record<string, number> {
+  const halves = halfDemandsOf(cost, manaSources, requiredTotals);
   if (halves.length === 1) return halves[0] ?? {};
   const castable = halves.filter((demand) =>
     Object.entries(demand).every(
@@ -394,6 +394,33 @@ export function castDemandOf(
     ),
   );
   return castable[0] ?? {};
+}
+
+export function castDemandOf(
+  cost: string | null | undefined,
+  colors: string | undefined,
+  manaSources: Record<string, number>,
+  requiredTotals: Record<string, number>,
+): Record<string, number> {
+  if (!cost) {
+    const demand: Record<string, number> = {};
+    for (const c of colors ?? "") {
+      if ("WUBRG".includes(c)) demand[c] = 1;
+    }
+    return demand;
+  }
+  return chosenHalfDemand(cost, manaSources, requiredTotals);
+}
+
+// 混色の同数時タイブレークに使う必須色の集計対象。分割カードは
+// 実際に唱えられる側の色だけを返し、唱えられない側は数えない。
+// castDemandOf と同じ半分選択を共有し、扱いが食い違わないようにする。
+export function demandColorsOf(
+  cost: string | null | undefined,
+  manaSources: Record<string, number>,
+): string[] {
+  if (!cost) return [];
+  return Object.keys(chosenHalfDemand(cost, manaSources, {}));
 }
 
 export function analyze(
@@ -458,11 +485,8 @@ export function analyze(
   const maxPips: Record<string, number> = {};
   const requiredTotals: Record<string, number> = {};
   for (const [name, n] of spells) {
-    const req = manaRequirementsOf(PRE.cards[name]?.cost);
-    for (const c of "WUBRG") {
-      if ((req.required[c] ?? 0) > 0) {
-        requiredTotals[c] = (requiredTotals[c] ?? 0) + n;
-      }
+    for (const c of demandColorsOf(PRE.cards[name]?.cost, manaSources)) {
+      requiredTotals[c] = (requiredTotals[c] ?? 0) + n;
     }
   }
   for (const [name, n] of spells) {
