@@ -1685,13 +1685,42 @@ async function runJudge(ctx: Ctx, args: JudgeArgs): Promise<JudgeResult> {
     const claim = await tryClaimJudgment(ctx, args, row);
     if (claim) {
       let out: z.infer<typeof judgeOutputSchema>;
+      const inferenceStartedAt = Date.now();
+      // 初回失敗と再試行成功を比較できるよう、識別情報と所要時間を
+      // サーバーログへ残す。判定本文や個人情報は含めない。
+      const logJudge = (event: string, extra: Record<string, unknown> = {}) => {
+        // ログ出力の失敗が判定処理やclaim解放に影響しないよう隔離する
+        try {
+          console.error(
+            JSON.stringify({
+              scope: "judge",
+              event,
+              draftId: args.draftId,
+              deckIndex: args.deckIndex,
+              force: args.force,
+              packetChars: args.packet.length,
+              durationMs: Date.now() - inferenceStartedAt,
+              ...extra,
+            }),
+          );
+        } catch {
+          // ログは観測用。失敗しても判定を止めない
+        }
+      };
+      logJudge("inference_start");
       try {
         out = await ctx.inference.complete(args.packet, {
           schema: judgeOutputSchema,
           system: JUDGE_SYSTEM,
           timeout_secs: 180,
         });
-      } catch {
+        logJudge("inference_success");
+      } catch (err) {
+        logJudge("inference_failure", {
+          errorName: err instanceof Error ? err.name : typeof err,
+          errorMessage: err instanceof Error ? err.message : String(err),
+          errorStack: err instanceof Error ? err.stack : undefined,
+        });
         // 主張を解放する。生成済みの判定があった場合はそれを残す。
         if (claim.hadJudgment) {
           await db
