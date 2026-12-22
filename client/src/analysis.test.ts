@@ -564,6 +564,30 @@ describe("analyze: マナ源（#15）", () => {
     expect(castableOf("{1}{G/U}{G/U}", { G: 1, U: 1 })).toBe(true);
   });
 
+  test("非クリーチャー除去は別枠で数え、通常の除去枚数に含めない（#23）", () => {
+    const a = analyze(
+      [
+        "Deck",
+        "2 Perils of the Past",
+        "1 Kirk, Commanding Officer",
+        "1 Test of Courage",
+        "1 Hull Breach",
+        "1 Marooned",
+        "1 Munitions Enthusiast",
+        "9 Mountain",
+        "8 Forest",
+      ].join("\n"),
+      "",
+      "",
+    );
+    expect(a.noncreatureRemoval).toBe(5);
+    expect(a.removal).toBe(0);
+    expect(a.tricks).toBe(2);
+    const packet = buildPacket(a);
+    expect(packet).toContain("非クリーチャー除去：5枚");
+    expect(packet).toContain("removal_noncreature");
+  });
+
   test("無色ピップ{C}は汎用マナと区別して源不足を検出する（#15レビュー）", () => {
     const req = manaRequirementsOf("{1}{C}");
     expect(req.required.C).toBe(1);
