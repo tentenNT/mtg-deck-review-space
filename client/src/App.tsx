@@ -299,6 +299,11 @@ function MockTab({ onSaved }: { onSaved: () => void }) {
         reviewDate: todayJst(),
         force: vars.force,
       }),
+    // 生成は60秒以上かかることがあり、クライアント通信が先に失敗する。
+    // サーバーはclaim＋キャッシュで二重生成を防ぐため、通信エラー時は
+    // 自動再試行してよい（生成中なら完了を待ち、完了済みならキャッシュ）。
+    retry: 2,
+    retryDelay: 3000,
     onSuccess: (r, vars) => {
       if (!judgeGuardRef.current.isCurrent(vars.seq)) return;
       if (!r.ok) {
@@ -623,6 +628,11 @@ function CreateTab({ onSaved }: { onSaved: () => void }) {
         force: vars.force,
       });
     },
+    // 生成は60秒以上かかることがあり、クライアント通信が先に失敗する。
+    // サーバーはclaim＋キャッシュで二重生成を防ぐため、通信エラー時は
+    // 自動再試行してよい（生成中なら完了を待ち、完了済みならキャッシュ）。
+    retry: 2,
+    retryDelay: 3000,
     onSuccess: (r, vars) => {
       // 現在表示中の対象に対する最新リクエストの場合だけ画面へ反映する。
       if (!judgeGuardRef.current.isCurrent(vars.seq)) return;
