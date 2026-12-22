@@ -137,8 +137,10 @@ export interface Analysis {
   landNames: Record<string, number>;
   // 土地の色別マナ源数（基本土地＋produced_mana）。Cは無色源。
   manaSources: Record<string, number>;
-  // 呪文の色ピップ需要（ハイブリッドは各色0.5として数える）。
+  // 呪文の必須ピップ需要（色ピップと無色ピップ{C}）。
   manaPips: Record<string, number>;
+  // 代替可能なピップ需要（ハイブリッド{W/U}、ファイレクシア{W/P}等）。
+  manaAltPips: Record<string, number>;
   curve: [number, number][];
   creatures: number;
   removal: number;
@@ -263,18 +265,79 @@ const DEPENDENT_ROLES = new Set(["trick", "aura_trick", "bite"]);
 
 const MANA_COLORS = ["W", "U", "B", "R", "G", "C"] as const;
 
-// マナコスト文字列から色ピップ需要を数える。ハイブリッド（{W/U}）は
-// どちらの色でも払えるため各色0.5、ファイレクシア（{W/P}）はその色1とする。
-export function manaPipsOf(cost: string): Record<string, number> {
-  const pips: Record<string, number> = {};
-  for (const m of cost.matchAll(/\{([^}]+)\}/g)) {
+// マナ要求は「必須」と「代替可能」に分けて数える。
+// - 必須: {W}〜{G} の色ピップと {C} の無色ピップ。その色（無色）の
+//   マナでしか払えない。汎用マナ {1} はどちらでもないため数えない。
+// - 代替可能: ハイブリッド {W/U}（どちらか一方の色で払える）、
+//   ファイレクシア {W/P}（ライフ2点でも払える）、2色混成 {2/W}
+//   （汎用2点でも払える）。必須ピップへ分配して不足判定に流用しない。
+export interface ManaRequirements {
+  required: Record<string, number>;
+  alternative: Record<string, number>;
+}
+
+export function manaRequirementsOf(cost: string | null | undefined): ManaRequirements {
+  const required: Record<string, number> = {};
+  const alternative: Record<string, number> = {};
+  for (const m of (cost ?? "").matchAll(/\{([^}]+)\}/g)) {
     const symbol = m[1] ?? "";
-    const colors = [...symbol].filter((c) => "WUBRG".includes(c));
-    if (!colors.length) continue;
-    const each = symbol.includes("/") && !symbol.includes("/P") ? 1 / colors.length : 1;
-    for (const c of colors) pips[c] = (pips[c] ?? 0) + each;
+    const parts = symbol.split("/");
+    if (parts.length === 1) {
+      if ("WUBRGC".includes(symbol)) required[symbol] = (required[symbol] ?? 0) + 1;
+    } else if (parts.length === 2) {
+      // ハイブリッドは色順を正規化して同じ要求としてまとめる。
+      const key =
+        parts.every((p) => "WUBRG".includes(p))
+          ? [...parts].sort((a, b) => "WUBRG".indexOf(a) - "WUBRG".indexOf(b)).join("/")
+          : symbol;
+      alternative[key] = (alternative[key] ?? 0) + 1;
+    }
   }
-  return pips;
+  return { required, alternative };
+}
+
+// マナ源不足のフラグ。必須ピップは色ごとに、ハイブリッドは
+// どちらの色の源も無い場合だけ不足とする。ファイレクシアと
+// 2色混成はライフ／汎用マナで代替できるため不足に数えない。
+export function manaFlags(
+  pair: string,
+  manaSources: Record<string, number>,
+  manaPips: Record<string, number>,
+  manaAltPips: Record<string, number>,
+): string[] {
+  const flags: string[] = [];
+  for (const c of "WUBRG") {
+    const pips = manaPips[c] ?? 0;
+    const sources = manaSources[c] ?? 0;
+    if (pips > 0 && sources === 0) {
+      flags.push(`マナ源なし: ${c}ピップ${fmt1(pips)}に対し${c}源0`);
+    } else if (pips > 0 && !pair.includes(c) && sources <= 2) {
+      flags.push(`スプラッシュ源不足: ${c}ピップ${fmt1(pips)}に対し${c}源${sources}`);
+    }
+  }
+  const colorlessPips = manaPips.C ?? 0;
+  if (colorlessPips > 0 && (manaSources.C ?? 0) === 0) {
+    flags.push(`マナ源なし: Cピップ${fmt1(colorlessPips)}に対しC源0`);
+  }
+  for (const [key, n] of Object.entries(manaAltPips)) {
+    const parts = key.split("/");
+    if (parts.length === 2 && parts.every((p) => "WUBRG".includes(p))) {
+      if (parts.every((p) => (manaSources[p] ?? 0) === 0)) {
+        flags.push(
+          `マナ源なし: {${key}}ピップ${fmt1(n)}に対し${parts.map((p) => `${p}源0`).join("・")}`,
+        );
+      }
+    }
+  }
+  return flags;
+}
+
+// 代替ピップの表示文字列（例: "W/U2 W/P1"）。無ければ空文字。
+export function manaAltStr(manaAltPips: Record<string, number>): string {
+  return Object.entries(manaAltPips)
+    .filter(([, n]) => n > 0)
+    .map(([key, n]) => `${key}${fmt1(n)}`)
+    .join(" ");
 }
 
 export function analyze(
@@ -350,6 +413,7 @@ export function analyze(
   let gihSum = 0;
   let gihW = 0;
   const manaPips: Record<string, number> = {};
+  const manaAltPips: Record<string, number> = {};
   const syn: Record<string, number> = {};
   const incl = PRE.inclusion[pair] ?? {};
   const rows: CardRow[] = [];
@@ -372,8 +436,12 @@ export function analyze(
     if ([...roles].some((r) => TRICK_ROLES.has(r))) tricks += n;
     if ([...roles].some((r) => DEPENDENT_ROLES.has(r)) && !info.creature) dependent += n;
     for (const s of info.synergy) syn[s] = (syn[s] ?? 0) + n;
-    for (const [c, p] of Object.entries(manaPipsOf(info.cost))) {
+    const req = manaRequirementsOf(info.cost);
+    for (const [c, p] of Object.entries(req.required)) {
       manaPips[c] = (manaPips[c] ?? 0) + p * n;
+    }
+    for (const [key, p] of Object.entries(req.alternative)) {
+      manaAltPips[key] = (manaAltPips[key] ?? 0) + p * n;
     }
     gihSum += info.gih * n;
     gihW += n;
@@ -413,15 +481,7 @@ export function analyze(
       `戦闘強制圧力不足: 序盤生物${earlyCreatures}（中央値${tmpl.early_creatures}）/ 回避${evasion}（中央値${tmpl.evasion}）`,
     );
   if (missing.length) flags.push(`照合不可: ${missing.join(", ")}（${missingCount}枚）`);
-  for (const c of "WUBRG") {
-    const pips = manaPips[c] ?? 0;
-    const sources = manaSources[c] ?? 0;
-    if (pips > 0 && sources === 0) {
-      flags.push(`マナ源なし: ${c}ピップ${fmt1(pips)}に対し${c}源0`);
-    } else if (pips > 0 && !pair.includes(c) && sources <= 2) {
-      flags.push(`スプラッシュ源不足: ${c}ピップ${fmt1(pips)}に対し${c}源${sources}`);
-    }
-  }
+  flags.push(...manaFlags(pair, manaSources, manaPips, manaAltPips));
 
   const have = new Set(spells.map(([nm]) => nm));
   const staples = Object.entries(incl)
@@ -468,6 +528,7 @@ export function analyze(
     landNames,
     manaSources,
     manaPips,
+    manaAltPips,
     curve: Object.entries(curveMap)
       .map(([k, v]) => [Number(k), v] as [number, number])
       .sort((a, b) => a[0] - b[0]),
@@ -747,7 +808,11 @@ export function buildPacket(a: Analysis): string {
   )
     .map((c) => `${c}源${a.manaSources[c] ?? 0}/ピップ${fmt1(a.manaPips[c] ?? 0)}`)
     .join(" ");
-  L.push(`マナ源（土地のproduced_mana込み） ${sourceStr || "なし"}`);
+  const altStr = manaAltStr(a.manaAltPips);
+  L.push(
+    `マナ源（土地のproduced_mana込み） ${sourceStr || "なし"}` +
+      (altStr ? ` 代替ピップ（どちらかの色/ライフ/汎用で支払可） ${altStr}` : ""),
+  );
   L.push(`クリーチャー ${fmtDiff(a.creatures, tmpl?.creatures)}`);
   L.push(`除去(条件付き・バイト含む) ${fmtDiff(a.removal, tmpl?.removal)}`);
   L.push(`トリック ${fmtDiff(a.tricks, tmpl?.tricks)}`);

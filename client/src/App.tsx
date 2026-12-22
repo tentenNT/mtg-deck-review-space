@@ -13,6 +13,7 @@ dispName,
 fmt0,
 fmt1,
 jaName,
+manaAltStr,
 BASIC_JA,
 CATALOG,
 DATASET,
@@ -447,6 +448,8 @@ function MockTab({ onSaved }: { onSaved: () => void }) {
                 .filter((c) => (analysis.manaSources[c] ?? 0) > 0 || (analysis.manaPips[c] ?? 0) > 0)
                 .map((c) => `${c}源${analysis.manaSources[c] ?? 0}/ピップ${fmt1(analysis.manaPips[c] ?? 0)}`)
                 .join(" ") || "なし"}
+              {manaAltStr(analysis.manaAltPips) &&
+                ` 代替ピップ ${manaAltStr(analysis.manaAltPips)}`}
             </p>
             <p className="mt-1">
               カーブ: {analysis.curve.map(([cmc, n]) => `${cmc}:${n}`).join(" ")}
@@ -1236,6 +1239,7 @@ export function AnalysisView({ analysis: a }: { analysis: Analysis }) {
           .filter((c) => (a.manaSources[c] ?? 0) > 0 || (a.manaPips[c] ?? 0) > 0)
           .map((c) => `${c}源${a.manaSources[c] ?? 0}/ピップ${fmt1(a.manaPips[c] ?? 0)}`)
           .join(" ") || "なし"}
+        {manaAltStr(a.manaAltPips) && ` 代替ピップ ${manaAltStr(a.manaAltPips)}`}
       </p>
 
       {a.missing.length > 0 && (

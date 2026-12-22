@@ -1,7 +1,7 @@
 // analysis.ts の回帰テスト（Issue #3 / #5 / #6）。
 // 実行: bun test
 import { describe, expect, test } from "bun:test";
-import { analyze, analyzePicks, buildPacket, createLatestRequestGuard, dispName, jaName } from "./analysis";
+import { analyze, analyzePicks, buildPacket, createLatestRequestGuard, dispName, jaName, manaFlags, manaRequirementsOf } from "./analysis";
 
 const SAMPLE_PICKLOG = `P1P1 取: Munitions Enthusiast
 流: Sela, Tal Shiar Paradox、Conquest Mission、Organic Avulsion Unit、Combadge、Shuttle Ace、Humpback Whales、Obsidian Order Operative、Stray from History、Planetary Bombardment、Reckless Impulse、Astute Terraformer、I'm a Doctor, Not a . . .、Risa
@@ -295,6 +295,34 @@ describe("analyze: マナ源（#15）", () => {
       "",
     );
     expect(b.flags.some((f) => f.startsWith("マナ源なし: U"))).toBe(true);
+  });
+
+  test("ハイブリッドは必須ピップへ分配せず、片方の色源があれば警告しない（#15レビュー）", () => {
+    // Constable Odo は {3}{W/U}{W/U}。
+    const whiteOnly = analyze(["Deck", "1 Constable Odo", "17 Plains"].join("\n"), "", "");
+    expect(whiteOnly.manaPips.U ?? 0).toBe(0);
+    expect(whiteOnly.manaAltPips["W/U"]).toBe(2);
+    expect(whiteOnly.flags.some((f) => f.includes("U源") || f.includes("青"))).toBe(false);
+    const blueOnly = analyze(["Deck", "1 Constable Odo", "17 Island"].join("\n"), "", "");
+    expect(blueOnly.manaPips.W ?? 0).toBe(0);
+    expect(blueOnly.flags.some((f) => f.includes("W源"))).toBe(false);
+    // どちらの色源も無い場合だけ不足として検出する。
+    const neither = analyze(["Deck", "1 Constable Odo", "17 Mountain"].join("\n"), "", "");
+    expect(neither.flags.some((f) => f.startsWith("マナ源なし: {W/U}"))).toBe(true);
+  });
+
+  test("ファイレクシアはライフで代替できるため必須の源不足にしない（#15レビュー）", () => {
+    const req = manaRequirementsOf("{2}{W/P}");
+    expect(req.required.W ?? 0).toBe(0);
+    expect(req.alternative["W/P"]).toBe(1);
+    expect(manaFlags("RG", {}, req.required, req.alternative)).toEqual([]);
+  });
+
+  test("無色ピップ{C}は汎用マナと区別して源不足を検出する（#15レビュー）", () => {
+    const req = manaRequirementsOf("{1}{C}");
+    expect(req.required.C).toBe(1);
+    expect(manaFlags("RG", {}, req.required, req.alternative).some((f) => f.startsWith("マナ源なし: C"))).toBe(true);
+    expect(manaFlags("RG", { C: 4 }, req.required, req.alternative)).toEqual([]);
   });
 });
 
