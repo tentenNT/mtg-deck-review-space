@@ -151,6 +151,8 @@ export interface Analysis {
   curve: [number, number][];
   creatures: number;
   removal: number;
+  // 非クリーチャー除去（アーティファクト／エンチャント対象）。除去枚数には含めない。
+  noncreatureRemoval: number;
   tricks: number;
   dependent: number;
   twoDrop: number;
@@ -596,6 +598,7 @@ export function analyze(
 
   let creatures = 0;
   let removal = 0;
+  let noncreatureRemoval = 0;
   let tricks = 0;
   let dependent = 0;
   let twoDrop = 0;
@@ -626,6 +629,7 @@ export function analyze(
     }
     const roles = new Set(info.roles);
     if ([...roles].some((r) => REMOVAL_ROLES.has(r))) removal += n;
+    if (roles.has("removal_noncreature")) noncreatureRemoval += n;
     if ([...roles].some((r) => TRICK_ROLES.has(r))) tricks += n;
     if ([...roles].some((r) => DEPENDENT_ROLES.has(r)) && !info.creature) dependent += n;
     for (const s of info.synergy) syn[s] = (syn[s] ?? 0) + n;
@@ -728,6 +732,7 @@ export function analyze(
       .sort((a, b) => a[0] - b[0]),
     creatures,
     removal,
+    noncreatureRemoval,
     tricks,
     dependent,
     twoDrop,
@@ -1009,6 +1014,7 @@ export function buildPacket(a: Analysis): string {
   );
   L.push(`クリーチャー ${fmtDiff(a.creatures, tmpl?.creatures)}`);
   L.push(`除去(条件付き・バイト含む) ${fmtDiff(a.removal, tmpl?.removal)}`);
+  L.push(`非クリーチャー除去：${a.noncreatureRemoval}枚（除去枚数には含めない）`);
   L.push(`トリック ${fmtDiff(a.tricks, tmpl?.tricks)}`);
   L.push(`自クリーチャー依存呪文 ${fmtDiff(a.dependent, tmpl?.dependent)}`);
   L.push(`2マナ生物 ${fmtDiff(a.twoDrop, tmpl?.two_drop_creatures)}`);
