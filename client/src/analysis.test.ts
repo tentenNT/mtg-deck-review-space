@@ -318,6 +318,43 @@ describe("analyze: マナ源（#15）", () => {
     expect(manaFlags("RG", {}, req.required, req.alternative)).toEqual([]);
   });
 
+  test("タッチ色は表示カラーに小文字で添えられる（BGu）", () => {
+    const a = analyze(
+      [
+        "Deck",
+        "4 Assault Drone",
+        "4 Common Goal",
+        "1 Cetacean Ops",
+        "8 Swamp",
+        "8 Forest",
+        "1 Island",
+      ].join("\n"),
+      "",
+      "",
+    );
+    expect(a.pair).toBe("BG");
+    expect(a.displayPair).toBe("BGu");
+    expect(buildPacket(a)).toContain("# 判定パケット BGu");
+  });
+
+  test("3色目の呪文が4枚以上なら大文字で添えられる（BGU）", () => {
+    const a = analyze(
+      [
+        "Deck",
+        "4 Assault Drone",
+        "4 Common Goal",
+        "4 Cetacean Ops",
+        "6 Swamp",
+        "6 Forest",
+        "5 Island",
+      ].join("\n"),
+      "",
+      "",
+    );
+    expect(a.pair).toBe("BG");
+    expect(a.displayPair).toBe("BGU");
+  });
+
   test("無色ピップ{C}は汎用マナと区別して源不足を検出する（#15レビュー）", () => {
     const req = manaRequirementsOf("{1}{C}");
     expect(req.required.C).toBe(1);
