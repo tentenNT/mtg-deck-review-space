@@ -359,12 +359,16 @@ function halfDemandsOf(
   cost: string,
   manaSources: Record<string, number>,
   requiredTotals: Record<string, number>,
-): Record<string, number>[] {
+): { demand: Record<string, number>; requiredColors: string[]; castable: boolean }[] {
   return cost.split("//").map((half) => {
     const req = manaRequirementsOf(half);
     const demand: Record<string, number> = {};
+    const requiredColors: string[] = [];
     for (const c of "WUBRG") {
-      if ((req.required[c] ?? 0) > 0) demand[c] = req.required[c] ?? 0;
+      if ((req.required[c] ?? 0) > 0) {
+        demand[c] = req.required[c] ?? 0;
+        requiredColors.push(c);
+      }
     }
     for (const [key, count] of Object.entries(req.alternative)) {
       const parts = key.split("/");
@@ -377,23 +381,36 @@ function halfDemandsOf(
       const chosen = score(a) >= score(b) ? a : b;
       demand[chosen] = (demand[chosen] ?? 0) + count;
     }
-    return demand;
+    // 唱えられるかは混色の選択に依存させず判定する。必須ピップは
+    // その色の源で、混色シンボルは両色の源の合計で賄えるかを見る。
+    let castable = requiredColors.every(
+      (c) => (manaSources[c] ?? 0) >= (req.required[c] ?? 0),
+    );
+    for (const [key, count] of Object.entries(req.alternative)) {
+      const parts = key.split("/");
+      if (parts.length !== 2 || !parts.every((x) => "WUBRG".includes(x))) {
+        continue;
+      }
+      const [a, b] = parts as [string, string];
+      const available =
+        (manaSources[a] ?? 0) -
+        (req.required[a] ?? 0) +
+        ((manaSources[b] ?? 0) - (req.required[b] ?? 0));
+      if (available < count) castable = false;
+    }
+    return { demand, requiredColors, castable };
   });
 }
 
-function chosenHalfDemand(
+function chosenHalf(
   cost: string,
   manaSources: Record<string, number>,
   requiredTotals: Record<string, number>,
-): Record<string, number> {
+): { demand: Record<string, number>; requiredColors: string[]; castable: boolean } {
   const halves = halfDemandsOf(cost, manaSources, requiredTotals);
-  if (halves.length === 1) return halves[0] ?? {};
-  const castable = halves.filter((demand) =>
-    Object.entries(demand).every(
-      ([c, pips]) => (manaSources[c] ?? 0) >= pips,
-    ),
-  );
-  return castable[0] ?? {};
+  if (halves.length === 1) return halves[0] ?? { demand: {}, requiredColors: [], castable: false };
+  const castable = halves.filter((half) => half.castable);
+  return castable[0] ?? { demand: {}, requiredColors: [], castable: false };
 }
 
 export function castDemandOf(
@@ -409,18 +426,19 @@ export function castDemandOf(
     }
     return demand;
   }
-  return chosenHalfDemand(cost, manaSources, requiredTotals);
+  return chosenHalf(cost, manaSources, requiredTotals).demand;
 }
 
-// 混色の同数時タイブレークに使う必須色の集計対象。分割カードは
-// 実際に唱えられる側の色だけを返し、唱えられない側は数えない。
+// 混色の同数時タイブレークに使う必須色の集計対象。混色シンボル自身の
+// 選択結果には依存させず、必須ピップの色だけを返す。分割カードは
+// 実際に唱えられる側だけを対象とし、唱えられない側は数えない。
 // castDemandOf と同じ半分選択を共有し、扱いが食い違わないようにする。
 export function demandColorsOf(
   cost: string | null | undefined,
   manaSources: Record<string, number>,
 ): string[] {
   if (!cost) return [];
-  return Object.keys(chosenHalfDemand(cost, manaSources, {}));
+  return chosenHalf(cost, manaSources, {}).requiredColors;
 }
 
 export function analyze(

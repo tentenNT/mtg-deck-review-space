@@ -516,9 +516,28 @@ describe("analyze: マナ源（#15）", () => {
     // 唱えられない側の色はタイブレーク集計にも入らない。
     expect(demandColorsOf("{1}{R} // {2}{G}", { R: 1 })).toEqual(["R"]);
     expect(demandColorsOf("{1}{R} // {2}{G}", {})).toEqual([]);
+    // 混色シンボル自身はタイブレーク集計に入らない。
+    expect(demandColorsOf("{1}{G/U}{G/U}", { G: 4, U: 4 })).toEqual([]);
     // コスト欠損時のみ colors フォールバックを使う。
     expect(castDemandOf(null, "GU", {}, {})).toEqual({ G: 1, U: 1 });
     expect(castDemandOf("{3}", "", {}, {})).toEqual({});
+  });
+
+  test("必須カード数の差が混色の選択に一貫して効く", () => {
+    const a = analyze(
+      [
+        "Deck",
+        "3 Common Goal",
+        "2 Cetacean Ops",
+        "2 D'Vana Tendi, Optimistic Ensign",
+        "4 Forest",
+        "4 Island",
+      ].join("\n"),
+      "",
+      "",
+    );
+    // 源同数。必須は緑3・青2なので混色は緑として数え、緑5・青2で Gu。
+    expect(a.displayPair).toBe("Gu");
   });
 
   test("無色ピップ{C}は汎用マナと区別して源不足を検出する（#15レビュー）", () => {
