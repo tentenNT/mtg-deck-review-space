@@ -13,7 +13,7 @@
 export function isTransportError(err: unknown): boolean {
   if (!(err instanceof Error)) return false;
   if (err.name === "AbortError" || err.name === "TimeoutError") return true;
-  return /timed? ?out|network|fetch failed|connection|socket|gateway|busy|try again|\b50[234]\b/i.test(
+  return /the app is busy right now|timed? ?out|network|fetch failed|connection|socket|gateway|\b50[234]\b/i.test(
     err.message,
   );
 }

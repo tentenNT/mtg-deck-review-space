@@ -92,4 +92,9 @@ describe("isTransportError", () => {
       ),
     ).toBe(true);
   });
+
+  test("一般的な再試行案内だけのエラーは再試行対象外", () => {
+    expect(isTransportError(new Error("Invalid request. Please try again"))).toBe(false);
+    expect(isTransportError(new Error("This resource is busy"))).toBe(false);
+  });
 });
