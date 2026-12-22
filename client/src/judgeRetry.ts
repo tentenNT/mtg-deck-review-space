@@ -8,12 +8,12 @@
 // 再試行しない。サーバーが明示的に返した失敗（ok: false）は例外ではない
 // ので、ここでは再試行対象にならない。
 // 再試行してよい通信エラーかどうか。応答を受け取れなかった一時的な
-// 通信障害（タイムアウト、接続断、ゲートウェイ系）だけを対象とし、
+// 通信障害（タイムアウト、接続断、ゲートウェイ系、混雑応答）だけを対象とし、
 // JSON解析エラーやプログラム上の例外は即座に投げる。
 export function isTransportError(err: unknown): boolean {
   if (!(err instanceof Error)) return false;
   if (err.name === "AbortError" || err.name === "TimeoutError") return true;
-  return /timed? ?out|network|fetch failed|connection|socket|gateway|\b50[234]\b/i.test(
+  return /timed? ?out|network|fetch failed|connection|socket|gateway|busy|try again|\b50[234]\b/i.test(
     err.message,
   );
 }
