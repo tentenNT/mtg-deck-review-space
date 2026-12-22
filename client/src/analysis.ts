@@ -381,23 +381,38 @@ function halfDemandsOf(
       const chosen = score(a) >= score(b) ? a : b;
       demand[chosen] = (demand[chosen] ?? 0) + count;
     }
-    // 唱えられるかは混色の選択に依存させず判定する。必須ピップは
-    // その色の源で、混色シンボルは両色の源の合計で賄えるかを見る。
-    let castable = requiredColors.every(
-      (c) => (manaSources[c] ?? 0) >= (req.required[c] ?? 0),
-    );
+    // 唱えられるかは混色の選択に依存させず判定する。必須ピップを
+    // 差し引いた残りの源を、複数の混色シンボルへ重複なく割り当て
+    // られるかを確認する（同じ源を2つのシンボルに使わない）。
+    const remaining: Record<string, number> = {};
+    let castable = true;
+    for (const c of "WUBRG") {
+      remaining[c] = (manaSources[c] ?? 0) - (req.required[c] ?? 0);
+      if ((remaining[c] ?? 0) < 0) castable = false;
+    }
+    const hybridSymbols: [string, string][] = [];
     for (const [key, count] of Object.entries(req.alternative)) {
       const parts = key.split("/");
       if (parts.length !== 2 || !parts.every((x) => "WUBRG".includes(x))) {
         continue;
       }
-      const [a, b] = parts as [string, string];
-      const available =
-        (manaSources[a] ?? 0) -
-        (req.required[a] ?? 0) +
-        ((manaSources[b] ?? 0) - (req.required[b] ?? 0));
-      if (available < count) castable = false;
+      for (let i = 0; i < count; i++) {
+        hybridSymbols.push(parts as [string, string]);
+      }
     }
+    const assign = (index: number): boolean => {
+      if (index >= hybridSymbols.length) return true;
+      const [a, b] = hybridSymbols[index] as [string, string];
+      for (const c of [a, b]) {
+        if ((remaining[c] ?? 0) > 0) {
+          remaining[c] = (remaining[c] ?? 0) - 1;
+          if (assign(index + 1)) return true;
+          remaining[c] = (remaining[c] ?? 0) + 1;
+        }
+      }
+      return false;
+    };
+    if (castable && !assign(0)) castable = false;
     return { demand, requiredColors, castable };
   });
 }

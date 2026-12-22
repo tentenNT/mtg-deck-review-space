@@ -1,7 +1,7 @@
 // analysis.ts の回帰テスト（Issue #3 / #5 / #6）。
 // 実行: bun test
 import { describe, expect, test } from "bun:test";
-import { analyze, analyzePicks, buildPacket, castDemandOf, createLatestRequestGuard, demandColorsOf, dispName, jaName, manaFlags, manaRequirementsOf } from "./analysis";
+import { analyze, analyzePicks, buildPacket, castDemandOf, castableOf, createLatestRequestGuard, demandColorsOf, dispName, jaName, manaFlags, manaRequirementsOf } from "./analysis";
 
 const SAMPLE_PICKLOG = `P1P1 取: Munitions Enthusiast
 流: Sela, Tal Shiar Paradox、Conquest Mission、Organic Avulsion Unit、Combadge、Shuttle Ace、Humpback Whales、Obsidian Order Operative、Stray from History、Planetary Bombardment、Reckless Impulse、Astute Terraformer、I'm a Doctor, Not a . . .、Risa
@@ -555,6 +555,13 @@ describe("analyze: マナ源（#15）", () => {
     );
     // 混色2シンボルは緑1・青1で支払える。分類上は緑に数え、緑4枚で主色。
     expect(a.displayPair).toBe("G");
+  });
+
+  test("混色シンボル間で同じマナ源を重複して使えない", () => {
+    expect(castableOf("{1}{G/U}{G/R}", { G: 1 })).toBe(false);
+    expect(castableOf("{1}{G/U}{G/R}", { G: 2 })).toBe(true);
+    expect(castableOf("{1}{G/U}{G/R}", { G: 1, U: 1 })).toBe(true);
+    expect(castableOf("{1}{G/U}{G/U}", { G: 1, U: 1 })).toBe(true);
   });
 
   test("無色ピップ{C}は汎用マナと区別して源不足を検出する（#15レビュー）", () => {
