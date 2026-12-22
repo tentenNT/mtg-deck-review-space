@@ -268,7 +268,7 @@ def main():
         "signposts": signposts,
         "archetype_wr": archetype_wr,
     }
-    OUT.write_text(json.dumps(out, ensure_ascii=False))
+    OUT.write_text(json.dumps(out, ensure_ascii=False, indent=1))
     print(f"wrote {OUT} ({OUT.stat().st_size} bytes)")
     print("templates:", json.dumps(templates, indent=1)[:1200])
     print("premium removal R:", premium_removal["R"], " G:", premium_removal["G"])
