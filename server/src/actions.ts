@@ -1688,19 +1688,25 @@ async function runJudge(ctx: Ctx, args: JudgeArgs): Promise<JudgeResult> {
       const inferenceStartedAt = Date.now();
       // 初回失敗と再試行成功を比較できるよう、識別情報と所要時間を
       // サーバーログへ残す。判定本文や個人情報は含めない。
-      const logJudge = (event: string, extra: Record<string, unknown> = {}) =>
-        console.error(
-          JSON.stringify({
-            scope: "judge",
-            event,
-            draftId: args.draftId,
-            deckIndex: args.deckIndex,
-            force: args.force,
-            packetChars: args.packet.length,
-            durationMs: Date.now() - inferenceStartedAt,
-            ...extra,
-          }),
-        );
+      const logJudge = (event: string, extra: Record<string, unknown> = {}) => {
+        // ログ出力の失敗が判定処理やclaim解放に影響しないよう隔離する
+        try {
+          console.error(
+            JSON.stringify({
+              scope: "judge",
+              event,
+              draftId: args.draftId,
+              deckIndex: args.deckIndex,
+              force: args.force,
+              packetChars: args.packet.length,
+              durationMs: Date.now() - inferenceStartedAt,
+              ...extra,
+            }),
+          );
+        } catch {
+          // ログは観測用。失敗しても判定を止めない
+        }
+      };
       logJudge("inference_start");
       try {
         out = await ctx.inference.complete(args.packet, {

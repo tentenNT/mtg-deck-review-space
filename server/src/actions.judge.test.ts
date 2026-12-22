@@ -433,6 +433,7 @@ describe("自動判定", () => {
   test("生成失敗時は保存せず、再試行で成功する", async () => {
     const logs: string[] = [];
     const origError = console.error;
+    const origInferenceFails = inferenceFails;
     console.error = (...a: unknown[]) => logs.push(a.join(" "));
     try {
       inferenceFails = true;
@@ -448,6 +449,7 @@ describe("自動判定", () => {
       expect(failure?.force).toBe(false);
     } finally {
       console.error = origError;
+      inferenceFails = origInferenceFails;
     }
     expect(judgments.size).toBe(0);
     expect(reviews.length).toBe(0);
