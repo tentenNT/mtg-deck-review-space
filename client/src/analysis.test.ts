@@ -1,7 +1,7 @@
 // analysis.ts の回帰テスト（Issue #3 / #5 / #6）。
 // 実行: bun test
 import { describe, expect, test } from "bun:test";
-import { analyze, analyzePicks, buildPacket, createLatestRequestGuard, dispName, jaName, manaFlags, manaRequirementsOf } from "./analysis";
+import { analyze, analyzePicks, buildPacket, castDemandOf, castableOf, createLatestRequestGuard, demandColorsOf, dispName, jaName, manaFlags, manaRequirementsOf } from "./analysis";
 
 const SAMPLE_PICKLOG = `P1P1 取: Munitions Enthusiast
 流: Sela, Tal Shiar Paradox、Conquest Mission、Organic Avulsion Unit、Combadge、Shuttle Ace、Humpback Whales、Obsidian Order Operative、Stray from History、Planetary Bombardment、Reckless Impulse、Astute Terraformer、I'm a Doctor, Not a . . .、Risa
@@ -337,7 +337,7 @@ describe("analyze: マナ源（#15）", () => {
     expect(buildPacket(a)).toContain("# 判定パケット BGu");
   });
 
-  test("3色目の呪文が4枚以上なら大文字で添えられる（BGU）", () => {
+  test("3色目の呪文が4枚以上なら大文字で添えられる（UBG）", () => {
     const a = analyze(
       [
         "Deck",
@@ -351,8 +351,217 @@ describe("analyze: マナ源（#15）", () => {
       "",
       "",
     );
-    expect(a.pair).toBe("BG");
-    expect(a.displayPair).toBe("BGU");
+    expect(a.pair).toBe("UB");
+    expect(a.displayPair).toBe("UBG");
+  });
+
+  test("混色カードの使う予定が無い色はタッチにならない", () => {
+    const a = analyze(
+      [
+        "Deck",
+        "4 Planetary Bombardment",
+        "4 Common Goal",
+        "2 Constable Odo",
+        "8 Mountain",
+        "8 Forest",
+      ].join("\n"),
+      "",
+      "",
+    );
+    expect(a.pair).toBe("RG");
+    expect(a.displayPair).toBe("RG");
+  });
+
+  test("混色は土地源の多い側の色として数える", () => {
+    const a = analyze(
+      ["Deck", "6 Common Goal", "2 Daniels, Temporal Agent", "10 Forest", "1 Swamp"].join(
+        "\n",
+      ),
+      "",
+      "",
+    );
+    expect(a.displayPair).toBe("G");
+  });
+
+  test("起動能力の色は専用土地がある場合だけタッチになる", () => {
+    const base = [
+      "Deck",
+      "4 Common Goal",
+      "4 70,000 Light-Years from Home",
+      "1 Warp Speed",
+      "8 Forest",
+    ];
+    const noIsland = analyze([...base, "8 Plains"].join("\n"), "", "");
+    expect(noIsland.displayPair).toBe("WG");
+    const withIsland = analyze([...base, "7 Plains", "1 Island"].join("\n"), "", "");
+    expect(withIsland.displayPair).toBe("WGu");
+  });
+
+  test("タッチ色は最大ピップを土地源で賄えないと表示されない", () => {
+    const a = analyze(
+      [
+        "Deck",
+        "4 Assault Drone",
+        "4 Common Goal",
+        "1 Deep Space Scan",
+        "8 Swamp",
+        "8 Forest",
+        "1 Island",
+      ].join("\n"),
+      "",
+      "",
+    );
+    expect(a.displayPair).toBe("BG");
+  });
+
+  test("主色が1色だけならタッチは小文字のまま（統計ペア補完に引きずられない）", () => {
+    const splash = analyze(
+      ["Deck", "6 Common Goal", "2 Cetacean Ops", "10 Forest", "1 Island"].join("\n"),
+      "",
+      "",
+    );
+    expect(splash.displayPair).toBe("Gu");
+    const noSource = analyze(
+      ["Deck", "6 Common Goal", "1 Cetacean Ops", "11 Forest"].join("\n"),
+      "",
+      "",
+    );
+    expect(noSource.displayPair).toBe("G");
+  });
+
+  test("主色でも土地源でピップを賄えない色は無視される（公式ルール）", () => {
+    const a = analyze(
+      [
+        "Deck",
+        "4 Assault Drone",
+        "4 Common Goal",
+        "4 Cetacean Ops",
+        "6 Swamp",
+        "6 Forest",
+      ].join("\n"),
+      "",
+      "",
+    );
+    expect(a.displayPair).toBe("BG");
+  });
+
+  test("唱えられない多色カードは部分タッチとして数えない", () => {
+    const a = analyze(
+      [
+        "Deck",
+        "4 Planetary Bombardment",
+        "3 Common Goal",
+        "1 All Good Things . . .",
+        "8 Mountain",
+        "8 Forest",
+      ].join("\n"),
+      "",
+      "",
+    );
+    // All Good Things（{3}{G}{U}）は島が無く唱えられないため除外され、
+    // 緑は3枚でタッチになる。
+    expect(a.displayPair).toBe("Rg");
+  });
+
+  test("混色の同数時は必須カード数、それも同数ならWUBRG順で選ぶ", () => {
+    const requiredDiff = analyze(
+      [
+        "Deck",
+        "4 Assault Drone",
+        "2 Daniels, Temporal Agent",
+        "4 Swamp",
+        "4 Forest",
+      ].join("\n"),
+      "",
+      "",
+    );
+    expect(requiredDiff.displayPair).toBe("B");
+    const fullTie = analyze(
+      [
+        "Deck",
+        "4 Planetary Bombardment",
+        "2 Daniels, Temporal Agent",
+        "4 Mountain",
+        "4 Swamp",
+        "4 Forest",
+      ].join("\n"),
+      "",
+      "",
+    );
+    expect(fullTie.displayPair).toBe("Rb");
+  });
+
+  test("複数の混色シンボルと複数の混色カードでも反対側はタッチにならない", () => {
+    const a = analyze(
+      [
+        "Deck",
+        "4 70,000 Light-Years from Home",
+        "3 Constable Odo",
+        "8 Plains",
+        "2 Island",
+      ].join("\n"),
+      "",
+      "",
+    );
+    expect(a.displayPair).toBe("W");
+  });
+
+  test("ファイレクシア／2色混成は色要求にならず、分割は唱えられる側だけ数える", () => {
+    expect(castDemandOf("{2}{W/P}", "W", {}, {})).toEqual({});
+    expect(castDemandOf("{2/W}", "W", {}, {})).toEqual({});
+    expect(castDemandOf("{1}{R} // {2}{G}", "RG", { R: 1 }, {})).toEqual({
+      R: 1,
+    });
+    expect(castDemandOf("{1}{R} // {2}{G}", "RG", {}, {})).toEqual({});
+    // 唱えられない側の色はタイブレーク集計にも入らない。
+    expect(demandColorsOf("{1}{R} // {2}{G}", { R: 1 })).toEqual(["R"]);
+    expect(demandColorsOf("{1}{R} // {2}{G}", {})).toEqual([]);
+    // 混色シンボル自身はタイブレーク集計に入らない。
+    expect(demandColorsOf("{1}{G/U}{G/U}", { G: 4, U: 4 })).toEqual([]);
+    // コスト欠損時のみ colors フォールバックを使う。
+    expect(castDemandOf(null, "GU", {}, {})).toEqual({ G: 1, U: 1 });
+    expect(castDemandOf("{3}", "", {}, {})).toEqual({});
+  });
+
+  test("必須カード数の差が混色の選択に一貫して効く", () => {
+    const a = analyze(
+      [
+        "Deck",
+        "3 Common Goal",
+        "2 Cetacean Ops",
+        "2 D'Vana Tendi, Optimistic Ensign",
+        "4 Forest",
+        "4 Island",
+      ].join("\n"),
+      "",
+      "",
+    );
+    // 源同数。必須は緑3・青2なので混色は緑として数え、緑5・青2で Gu。
+    expect(a.displayPair).toBe("Gu");
+  });
+
+  test("混色シンボルを両色に分けて支払えるカードは分類から消えない", () => {
+    const a = analyze(
+      [
+        "Deck",
+        "3 Common Goal",
+        "1 D'Vana Tendi, Optimistic Ensign",
+        "1 Forest",
+        "1 Island",
+        "8 Mountain",
+      ].join("\n"),
+      "",
+      "",
+    );
+    // 混色2シンボルは緑1・青1で支払える。分類上は緑に数え、緑4枚で主色。
+    expect(a.displayPair).toBe("G");
+  });
+
+  test("混色シンボル間で同じマナ源を重複して使えない", () => {
+    expect(castableOf("{1}{G/U}{G/R}", { G: 1 })).toBe(false);
+    expect(castableOf("{1}{G/U}{G/R}", { G: 2 })).toBe(true);
+    expect(castableOf("{1}{G/U}{G/R}", { G: 1, U: 1 })).toBe(true);
+    expect(castableOf("{1}{G/U}{G/U}", { G: 1, U: 1 })).toBe(true);
   });
 
   test("無色ピップ{C}は汎用マナと区別して源不足を検出する（#15レビュー）", () => {

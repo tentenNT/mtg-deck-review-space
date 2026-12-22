@@ -9,6 +9,8 @@ export interface CardInfo {
   cost: string;
   cmc: number;
   colors: string;
+  // 色固有性。起動能力の色を含む（例: Warp Speed は colors=G、identity=GU）。
+  identity: string;
   rarity: string;
   type: string;
   creature: boolean;
@@ -132,8 +134,9 @@ export interface CardRow {
 export interface Analysis {
   // 主色ペア（統計比較の基準。トロフィーテンプレートや色ペア勝率に使う）。
   pair: string;
-  // 表示用デッキカラー。主色ペアにタッチ色を小文字で添える（例: BGu）。
-  // その色の呪文が4枚以上ある場合は3色目として大文字で添える（例: BGU）。
+  // 表示用デッキカラー（17Lands新ルール準拠）。主色（唱えるカード4枚
+  // 以上）を大文字、タッチ色を小文字で添える（例: BGu、BGU）。
+  // 混色は源の多い側を選び、起動能力色は専用土地がある場合だけタッチ。
   displayPair: string;
   record: string;
   spells: number;
@@ -344,6 +347,126 @@ export function manaAltStr(manaAltPips: Record<string, number>): string {
     .join(" ");
 }
 
+// 唱えるために必要な色とピップ数（17Lands公式の色分類ルール準拠）。
+// - 必須ピップの色を数える。混色（ハイブリッド）は土地源の多い側を
+//   1つ選ぶ。同数なら必須カードの多い側、それも同数ならWUBRG順。
+// - ファイレクシア／2色混成は色を要求しない。
+// - 分割カードは唱えられる側（土地源でピップを賄える側）だけを数える。
+//   両側とも唱えられる場合は先の側、どちらも唱えられない場合は空。
+// - コスト情報が欠損している場合だけ colors をフォールバックに使う。
+//   コストがあって必須色要求が無いカードを colors で数え直さない。
+function halfDemandsOf(
+  cost: string,
+  manaSources: Record<string, number>,
+  requiredTotals: Record<string, number>,
+): { demand: Record<string, number>; requiredColors: string[]; castable: boolean }[] {
+  return cost.split("//").map((half) => {
+    const req = manaRequirementsOf(half);
+    const demand: Record<string, number> = {};
+    const requiredColors: string[] = [];
+    for (const c of "WUBRG") {
+      if ((req.required[c] ?? 0) > 0) {
+        demand[c] = req.required[c] ?? 0;
+        requiredColors.push(c);
+      }
+    }
+    for (const [key, count] of Object.entries(req.alternative)) {
+      const parts = key.split("/");
+      if (parts.length !== 2 || !parts.every((p) => "WUBRG".includes(p))) {
+        continue;
+      }
+      const [a, b] = parts as [string, string];
+      const score = (c: string) =>
+        (manaSources[c] ?? 0) * 1000 + (requiredTotals[c] ?? 0);
+      const chosen = score(a) >= score(b) ? a : b;
+      demand[chosen] = (demand[chosen] ?? 0) + count;
+    }
+    // 唱えられるかは混色の選択に依存させず判定する。必須ピップを
+    // 差し引いた残りの源を、複数の混色シンボルへ重複なく割り当て
+    // られるかを確認する（同じ源を2つのシンボルに使わない）。
+    const remaining: Record<string, number> = {};
+    let castable = true;
+    for (const c of "WUBRG") {
+      remaining[c] = (manaSources[c] ?? 0) - (req.required[c] ?? 0);
+      if ((remaining[c] ?? 0) < 0) castable = false;
+    }
+    const hybridSymbols: [string, string][] = [];
+    for (const [key, count] of Object.entries(req.alternative)) {
+      const parts = key.split("/");
+      if (parts.length !== 2 || !parts.every((x) => "WUBRG".includes(x))) {
+        continue;
+      }
+      for (let i = 0; i < count; i++) {
+        hybridSymbols.push(parts as [string, string]);
+      }
+    }
+    const assign = (index: number): boolean => {
+      if (index >= hybridSymbols.length) return true;
+      const [a, b] = hybridSymbols[index] as [string, string];
+      for (const c of [a, b]) {
+        if ((remaining[c] ?? 0) > 0) {
+          remaining[c] = (remaining[c] ?? 0) - 1;
+          if (assign(index + 1)) return true;
+          remaining[c] = (remaining[c] ?? 0) + 1;
+        }
+      }
+      return false;
+    };
+    if (castable && !assign(0)) castable = false;
+    return { demand, requiredColors, castable };
+  });
+}
+
+function chosenHalf(
+  cost: string,
+  manaSources: Record<string, number>,
+  requiredTotals: Record<string, number>,
+): { demand: Record<string, number>; requiredColors: string[]; castable: boolean } {
+  const halves = halfDemandsOf(cost, manaSources, requiredTotals);
+  if (halves.length === 1) return halves[0] ?? { demand: {}, requiredColors: [], castable: false };
+  const castable = halves.filter((half) => half.castable);
+  return castable[0] ?? { demand: {}, requiredColors: [], castable: false };
+}
+
+export function castDemandOf(
+  cost: string | null | undefined,
+  colors: string | undefined,
+  manaSources: Record<string, number>,
+  requiredTotals: Record<string, number>,
+): Record<string, number> {
+  if (!cost) {
+    const demand: Record<string, number> = {};
+    for (const c of colors ?? "") {
+      if ("WUBRG".includes(c)) demand[c] = 1;
+    }
+    return demand;
+  }
+  return chosenHalf(cost, manaSources, requiredTotals).demand;
+}
+
+// 混色の同数時タイブレークに使う必須色の集計対象。混色シンボル自身の
+// 選択結果には依存させず、必須ピップの色だけを返す。分割カードは
+// 実際に唱えられる側だけを対象とし、唱えられない側は数えない。
+// castDemandOf と同じ半分選択を共有し、扱いが食い違わないようにする。
+export function demandColorsOf(
+  cost: string | null | undefined,
+  manaSources: Record<string, number>,
+): string[] {
+  if (!cost) return [];
+  return chosenHalf(cost, manaSources, {}).requiredColors;
+}
+
+// 実際に唱えられるかの判定。分類上どの色に数えるか（castDemandOf）とは
+// 分離する。混色シンボルは両色に分けて支払えるため、分類用に選んだ色の
+// ピップ数をそのまま支払い可能性の判定に流用しない。
+export function castableOf(
+  cost: string | null | undefined,
+  manaSources: Record<string, number>,
+): boolean {
+  if (!cost) return true;
+  return chosenHalf(cost, manaSources, {}).castable;
+}
+
 export function analyze(
   deckText: string,
   record: string,
@@ -392,26 +515,82 @@ export function analyze(
     if (r !== undefined) side.push([r, n]);
   }
 
-  const colorCounts: Record<string, number> = {};
+  // デッキカラー分類（17Lands公式ブログの新ルールに統一）。
+  // 1. 混色（ハイブリッド）は土地源の多い側の色を1つ選んで数える。
+  // 2. 起動能力の色（色固有性にだけある色）は、その色の土地源がある
+  //    場合だけタッチとして数え、主色にはならない。
+  // 3. 色は、その色の最大ピップ数を土地源で賄える場合だけ数える。
+  //    主色・タッチを問わず、源が足りない色は無視する。土地以外の
+  //    源は数えない（マナ源集計と同じ方針）。唱えられない多色カードは
+  //    部分的なタッチとして数えず、カードごと除外する。
+  // 主色は唱えるのに必要なカード4枚以上、タッチは3枚以下。
+  // 表示用カラーと統計参照用の主色ペアは独立に決める。
+  const castCounts: Record<string, number> = {};
+  const requiredTotals: Record<string, number> = {};
   for (const [name, n] of spells) {
-    for (const c of PRE.cards[name]?.colors ?? "") {
-      colorCounts[c] = (colorCounts[c] ?? 0) + n;
+    for (const c of demandColorsOf(PRE.cards[name]?.cost, manaSources)) {
+      requiredTotals[c] = (requiredTotals[c] ?? 0) + n;
     }
   }
-  const top2 = Object.keys(colorCounts)
-    .sort((a, b) => (colorCounts[b] ?? 0) - (colorCounts[a] ?? 0))
-    .slice(0, 2);
-  const pair = top2.sort((a, b) => "WUBRG".indexOf(a) - "WUBRG".indexOf(b)).join("");
-  // 表示用デッキカラー: 主色ペア以外の色は、呪文3枚以下ならタッチとして
-  // 小文字（BGu）、4枚以上なら3色目として大文字（BGU）で添える。
-  const extraColors = Object.keys(colorCounts)
-    .filter((c) => !pair.includes(c))
+  for (const [name, n] of spells) {
+    const info = PRE.cards[name];
+    const demand = castDemandOf(
+      info?.cost,
+      info?.colors,
+      manaSources,
+      requiredTotals,
+    );
+    // 唱えられないカードは色分類から除外する（多色カードの部分タッチ防止）。
+    // 支払い可能性は分類用の色選択とは分けて判定する。コスト欠損時は
+    // フォールバックした色の源があるかで判定する。
+    const castable = info?.cost
+      ? castableOf(info.cost, manaSources)
+      : Object.entries(demand).every(
+          ([c, pips]) => (manaSources[c] ?? 0) >= pips,
+        );
+    if (!castable) continue;
+    for (const c of Object.keys(demand)) {
+      castCounts[c] = (castCounts[c] ?? 0) + n;
+    }
+  }
+  const byCountThenColor = (a: string, b: string) =>
+    (castCounts[b] ?? 0) - (castCounts[a] ?? 0) ||
+    "WUBRG".indexOf(a) - "WUBRG".indexOf(b);
+  const castColors = Object.keys(castCounts).sort(byCountThenColor);
+  const mainColors = castColors.filter((c) => (castCounts[c] ?? 0) >= 4);
+  const splashColors = castColors.filter((c) => (castCounts[c] ?? 0) <= 3);
+  // 起動能力の色: 色固有性にあり、唱える色にも土地の produced_mana にも
+  // 無い色。その色の土地源がある場合だけタッチとして数える。
+  const abilitySplash = new Set<string>();
+  const deckCards: [string, number][] = [
+    ...spells,
+    ...Object.entries(landNames),
+  ];
+  for (const [name] of deckCards) {
+    const info = PRE.cards[name];
+    if (!info) continue;
+    for (const c of info.identity ?? "") {
+      if (!"WUBRG".includes(c)) continue;
+      if ((castCounts[c] ?? 0) > 0) continue;
+      if ((info.colors ?? "").includes(c)) continue;
+      if ((info.produced_mana ?? "").includes(c)) continue;
+      if ((manaSources[c] ?? 0) > 0) abilitySplash.add(c);
+    }
+  }
+  // 統計参照用の主色ペアは主色の上位2色。主色が足りなければ
+  // 唱えるカードの多い色で補う（表示用カラーとは独立）。
+  const pairColors = [...mainColors, ...castColors.filter((c) => !mainColors.includes(c))]
+    .slice(0, 2)
+    .sort((a, b) => "WUBRG".indexOf(a) - "WUBRG".indexOf(b));
+  const pair = pairColors.join("");
+  const upperColors = mainColors
+    .slice()
+    .sort((a, b) => "WUBRG".indexOf(a) - "WUBRG".indexOf(b));
+  const lowerColors = [...new Set([...splashColors, ...abilitySplash])]
+    .filter((c) => !upperColors.includes(c))
     .sort((a, b) => "WUBRG".indexOf(a) - "WUBRG".indexOf(b));
   const displayPair =
-    pair +
-    extraColors
-      .map((c) => ((colorCounts[c] ?? 0) <= 3 ? c.toLowerCase() : c))
-      .join("");
+    upperColors.join("") + lowerColors.map((c) => c.toLowerCase()).join("");
   const tmpl = PRE.templates[pair];
   const wr = PRE.archetype_wr[pair];
 
