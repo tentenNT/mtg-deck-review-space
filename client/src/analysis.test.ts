@@ -1,7 +1,7 @@
 // analysis.ts の回帰テスト（Issue #3 / #5 / #6）。
 // 実行: bun test
 import { describe, expect, test } from "bun:test";
-import { analyze, analyzePicks, buildPacket, createLatestRequestGuard, dispName, jaName } from "./analysis";
+import { analyze, analyzePicks, buildPacket, createLatestRequestGuard, dispName, jaName, manaFlags, manaRequirementsOf } from "./analysis";
 
 const SAMPLE_PICKLOG = `P1P1 取: Munitions Enthusiast
 流: Sela, Tal Shiar Paradox、Conquest Mission、Organic Avulsion Unit、Combadge、Shuttle Ace、Humpback Whales、Obsidian Order Operative、Stray from History、Planetary Bombardment、Reckless Impulse、Astute Terraformer、I'm a Doctor, Not a . . .、Risa
@@ -255,6 +255,74 @@ describe("analyze: 未照合カードがある場合の確率計算（#6）", ()
     expect(packet.length).toBeLessThanOrEqual(3500);
     expect(packet).toContain("パック内GIH1位 15/38");
     expect(packet).toContain("初手に2マナ生物がある確率 44.8%");
+  });
+});
+
+describe("analyze: マナ源（#15）", () => {
+  test("基本土地でない土地はproduced_manaでマナ源に数えられる（#15）", () => {
+    const a = analyze(
+      [
+        "Deck",
+        "1 Cetacean Ops",
+        "1 Earth, Sector 001",
+        "8 Island",
+        "8 Forest",
+      ].join("\n"),
+      "",
+      "",
+    );
+    expect(a.lands).toBe(17);
+    expect(a.manaSources.U).toBe(9);
+    expect(a.manaSources.G).toBe(9);
+    expect(a.manaPips.U).toBeGreaterThan(0);
+    const packet = buildPacket(a);
+    expect(packet).toContain("マナ源（土地のproduced_mana込み）");
+    expect(packet).toContain("U源9");
+    expect(packet).toContain("G源9");
+  });
+
+  test("スプラッシュ色の源が少ない場合はフラグが立つ（#15）", () => {
+    const a = analyze(
+      ["Deck", "1 Planetary Bombardment", "1 Common Goal", "1 Earth, Sector 001", "9 Mountain", "8 Forest"].join("\n"),
+      "",
+      "",
+    );
+    // Earth, Sector 001はU/G源。青呪文は無いためスプラッシュ不足にはならない。
+    expect(a.flags.some((f) => f.startsWith("スプラッシュ源不足"))).toBe(false);
+    const b = analyze(
+      ["Deck", "1 Cetacean Ops", "1 Planetary Bombardment", "9 Mountain", "8 Forest"].join("\n"),
+      "",
+      "",
+    );
+    expect(b.flags.some((f) => f.startsWith("マナ源なし: U"))).toBe(true);
+  });
+
+  test("ハイブリッドは必須ピップへ分配せず、片方の色源があれば警告しない（#15レビュー）", () => {
+    // Constable Odo は {3}{W/U}{W/U}。
+    const whiteOnly = analyze(["Deck", "1 Constable Odo", "17 Plains"].join("\n"), "", "");
+    expect(whiteOnly.manaPips.U ?? 0).toBe(0);
+    expect(whiteOnly.manaAltPips["W/U"]).toBe(2);
+    expect(whiteOnly.flags.some((f) => f.includes("U源") || f.includes("青"))).toBe(false);
+    const blueOnly = analyze(["Deck", "1 Constable Odo", "17 Island"].join("\n"), "", "");
+    expect(blueOnly.manaPips.W ?? 0).toBe(0);
+    expect(blueOnly.flags.some((f) => f.includes("W源"))).toBe(false);
+    // どちらの色源も無い場合だけ不足として検出する。
+    const neither = analyze(["Deck", "1 Constable Odo", "17 Mountain"].join("\n"), "", "");
+    expect(neither.flags.some((f) => f.startsWith("マナ源なし: {W/U}"))).toBe(true);
+  });
+
+  test("ファイレクシアはライフで代替できるため必須の源不足にしない（#15レビュー）", () => {
+    const req = manaRequirementsOf("{2}{W/P}");
+    expect(req.required.W ?? 0).toBe(0);
+    expect(req.alternative["W/P"]).toBe(1);
+    expect(manaFlags("RG", {}, req.required, req.alternative)).toEqual([]);
+  });
+
+  test("無色ピップ{C}は汎用マナと区別して源不足を検出する（#15レビュー）", () => {
+    const req = manaRequirementsOf("{1}{C}");
+    expect(req.required.C).toBe(1);
+    expect(manaFlags("RG", {}, req.required, req.alternative).some((f) => f.startsWith("マナ源なし: C"))).toBe(true);
+    expect(manaFlags("RG", { C: 4 }, req.required, req.alternative)).toEqual([]);
   });
 });
 
