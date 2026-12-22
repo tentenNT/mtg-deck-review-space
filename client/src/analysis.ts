@@ -130,7 +130,11 @@ export interface CardRow {
 }
 
 export interface Analysis {
+  // 主色ペア（統計比較の基準。トロフィーテンプレートや色ペア勝率に使う）。
   pair: string;
+  // 表示用デッキカラー。主色ペアにタッチ色を小文字で添える（例: BGu）。
+  // その色の呪文が4枚以上ある場合は3色目として大文字で添える（例: BGU）。
+  displayPair: string;
   record: string;
   spells: number;
   lands: number;
@@ -398,6 +402,16 @@ export function analyze(
     .sort((a, b) => (colorCounts[b] ?? 0) - (colorCounts[a] ?? 0))
     .slice(0, 2);
   const pair = top2.sort((a, b) => "WUBRG".indexOf(a) - "WUBRG".indexOf(b)).join("");
+  // 表示用デッキカラー: 主色ペア以外の色は、呪文3枚以下ならタッチとして
+  // 小文字（BGu）、4枚以上なら3色目として大文字（BGU）で添える。
+  const extraColors = Object.keys(colorCounts)
+    .filter((c) => !pair.includes(c))
+    .sort((a, b) => "WUBRG".indexOf(a) - "WUBRG".indexOf(b));
+  const displayPair =
+    pair +
+    extraColors
+      .map((c) => ((colorCounts[c] ?? 0) <= 3 ? c.toLowerCase() : c))
+      .join("");
   const tmpl = PRE.templates[pair];
   const wr = PRE.archetype_wr[pair];
 
@@ -522,6 +536,7 @@ export function analyze(
 
   return {
     pair,
+    displayPair,
     record,
     spells: spellCount,
     lands,
@@ -792,7 +807,7 @@ function fmtDiff(val: number, median: number | undefined): string {
 export function buildPacket(a: Analysis): string {
   const tmpl = a.template;
   const L: string[] = [];
-  L.push(`# 判定パケット ${a.pair} ${a.record}`.trim());
+  L.push(`# 判定パケット ${a.displayPair} ${a.record}`.trim());
   L.push(
     `データ: ${PRE.dataset} カタログ${PRE.catalog} / ${a.pair}勝率${fmt1((a.archetypeWr ?? 0) * 100)}% / トロフィー${tmpl?.n ?? "?"}デッキ比較`,
   );

@@ -439,7 +439,7 @@ function MockTab({ onSaved }: { onSaved: () => void }) {
               {total < 40 ? `／あと${40 - total}枚で判定できます` : ""}
             </p>
             <p className="mt-1">
-              色 {analysis.pair || "未確定"}／平均GIH {fmt1(analysis.avgGih * 100)}%／除去{" "}
+              色 {analysis.displayPair || "未確定"}／平均GIH {fmt1(analysis.avgGih * 100)}%／除去{" "}
               {analysis.removal}枚／2マナ生物 {analysis.twoDrop}枚
             </p>
             <p className="mt-1">
@@ -1211,10 +1211,11 @@ export function AnalysisView({ analysis: a }: { analysis: Analysis }) {
     <div>
       <div className="flex flex-wrap items-baseline gap-x-3">
         <span className="text-2xl font-bold">
-          {a.pair || "色不明"}
-          {a.pair && (
+          {a.displayPair || "色不明"}
+          {a.displayPair && (
             <span className="ml-2 text-base font-medium text-[var(--dim)]">
-              {a.pair
+              {a.displayPair
+                .toUpperCase()
                 .split("")
                 .map((c) => COLOR_JA[c] ?? c)
                 .join("")}
@@ -1422,12 +1423,12 @@ function HistoryItem({ review, onOpen }: { review: Review; onOpen: () => void })
       <button
         type="button"
         onClick={onOpen}
-        aria-label={`${review.reviewDate} ${a.pair} ${review.record} の詳細を開く`}
+        aria-label={`${review.reviewDate} ${a.displayPair} ${review.record} の詳細を開く`}
         className="w-full rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] p-4 text-left"
       >
         <div className="flex flex-wrap items-baseline gap-x-3">
           <span className="font-mono text-sm text-[var(--dim)]">{review.reviewDate}</span>
-          <span className="text-lg font-bold">{a.pair}</span>
+          <span className="text-lg font-bold">{a.displayPair}</span>
           {review.record && <span className="font-medium">{review.record}</span>}
           <span className="font-mono text-sm">平均GIH {fmt1(a.avgGih * 100)}%</span>
         </div>
