@@ -22,6 +22,7 @@ type Analysis,
 type CardRow,
 } from "./analysis";
 import { parseMarkdownBlocks, type InlineSegment } from "./markdown";
+import { withJudgeRetry } from "./judgeRetry";
 import {
   BASIC_NAMES,
   buildMockDeckText,
@@ -286,19 +287,21 @@ function MockTab({ onSaved }: { onSaved: () => void }) {
 
   const judge = useMutation({
     mutationFn: (vars: { analysis: Analysis; deckText: string; force: boolean; seq: number }) =>
-      api.judgeDraft({
-        draftId,
-        deckIndex: 0,
-        packet: buildPacket(vars.analysis),
-        deckText: vars.deckText,
-        record: MOCK_RECORD,
-        picklogText,
-        pickFlags: vars.analysis.picklogFlags.join("\n"),
-        deckSummary: "",
-        diffSummary: "",
-        reviewDate: todayJst(),
-        force: vars.force,
-      }),
+      withJudgeRetry(vars.force, () =>
+        api.judgeDraft({
+          draftId,
+          deckIndex: 0,
+          packet: buildPacket(vars.analysis),
+          deckText: vars.deckText,
+          record: MOCK_RECORD,
+          picklogText,
+          pickFlags: vars.analysis.picklogFlags.join("\n"),
+          deckSummary: "",
+          diffSummary: "",
+          reviewDate: todayJst(),
+          force: vars.force,
+        }),
+      ),
     onSuccess: (r, vars) => {
       if (!judgeGuardRef.current.isCurrent(vars.seq)) return;
       if (!r.ok) {
@@ -609,19 +612,21 @@ function CreateTab({ onSaved }: { onSaved: () => void }) {
       seq: number;
     }) => {
       const deck = vars.f.decks.find((d) => d.index === vars.deckIndex);
-      return api.judgeDraft({
-        draftId: vars.f.draftId,
-        deckIndex: vars.deckIndex,
-        packet: buildPacket(vars.analysis),
-        deckText: deck?.deckText ?? "",
-        record: vars.f.record,
-        picklogText: vars.f.picklogText,
-        pickFlags: vars.analysis.picklogFlags.join("\n"),
-        deckSummary: vars.f.summaryLines.join("\n"),
-        diffSummary: vars.f.diffLines.join("\n"),
-        reviewDate: todayJst(),
-        force: vars.force,
-      });
+      return withJudgeRetry(vars.force, () =>
+        api.judgeDraft({
+          draftId: vars.f.draftId,
+          deckIndex: vars.deckIndex,
+          packet: buildPacket(vars.analysis),
+          deckText: deck?.deckText ?? "",
+          record: vars.f.record,
+          picklogText: vars.f.picklogText,
+          pickFlags: vars.analysis.picklogFlags.join("\n"),
+          deckSummary: vars.f.summaryLines.join("\n"),
+          diffSummary: vars.f.diffLines.join("\n"),
+          reviewDate: todayJst(),
+          force: vars.force,
+        }),
+      );
     },
     onSuccess: (r, vars) => {
       // 現在表示中の対象に対する最新リクエストの場合だけ画面へ反映する。
