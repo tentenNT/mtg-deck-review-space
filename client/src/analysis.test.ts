@@ -337,7 +337,7 @@ describe("analyze: マナ源（#15）", () => {
     expect(buildPacket(a)).toContain("# 判定パケット BGu");
   });
 
-  test("3色目の呪文が4枚以上なら大文字で添えられる（BGU）", () => {
+  test("3色目の呪文が4枚以上なら大文字で添えられる（UBG）", () => {
     const a = analyze(
       [
         "Deck",
@@ -351,8 +351,67 @@ describe("analyze: マナ源（#15）", () => {
       "",
       "",
     );
-    expect(a.pair).toBe("BG");
-    expect(a.displayPair).toBe("BGU");
+    expect(a.pair).toBe("UB");
+    expect(a.displayPair).toBe("UBG");
+  });
+
+  test("混色カードの使う予定が無い色はタッチにならない", () => {
+    const a = analyze(
+      [
+        "Deck",
+        "4 Planetary Bombardment",
+        "4 Common Goal",
+        "2 Constable Odo",
+        "8 Mountain",
+        "8 Forest",
+      ].join("\n"),
+      "",
+      "",
+    );
+    expect(a.pair).toBe("RG");
+    expect(a.displayPair).toBe("RG");
+  });
+
+  test("混色は土地源の多い側の色として数える", () => {
+    const a = analyze(
+      ["Deck", "6 Common Goal", "2 Daniels, Temporal Agent", "10 Forest", "1 Swamp"].join(
+        "\n",
+      ),
+      "",
+      "",
+    );
+    expect(a.displayPair).toBe("G");
+  });
+
+  test("起動能力の色は専用土地がある場合だけタッチになる", () => {
+    const base = [
+      "Deck",
+      "4 Common Goal",
+      "4 70,000 Light-Years from Home",
+      "1 Warp Speed",
+      "8 Forest",
+    ];
+    const noIsland = analyze([...base, "8 Plains"].join("\n"), "", "");
+    expect(noIsland.displayPair).toBe("WG");
+    const withIsland = analyze([...base, "7 Plains", "1 Island"].join("\n"), "", "");
+    expect(withIsland.displayPair).toBe("WGu");
+  });
+
+  test("タッチ色は最大ピップを土地源で賄えないと表示されない", () => {
+    const a = analyze(
+      [
+        "Deck",
+        "4 Assault Drone",
+        "4 Common Goal",
+        "1 Deep Space Scan",
+        "8 Swamp",
+        "8 Forest",
+        "1 Island",
+      ].join("\n"),
+      "",
+      "",
+    );
+    expect(a.displayPair).toBe("BG");
   });
 
   test("無色ピップ{C}は汎用マナと区別して源不足を検出する（#15レビュー）", () => {

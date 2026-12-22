@@ -9,6 +9,8 @@ export interface CardInfo {
   cost: string;
   cmc: number;
   colors: string;
+  // 色固有性。起動能力の色を含む（例: Warp Speed は colors=G、identity=GU）。
+  identity: string;
   rarity: string;
   type: string;
   creature: boolean;
@@ -132,8 +134,9 @@ export interface CardRow {
 export interface Analysis {
   // 主色ペア（統計比較の基準。トロフィーテンプレートや色ペア勝率に使う）。
   pair: string;
-  // 表示用デッキカラー。主色ペアにタッチ色を小文字で添える（例: BGu）。
-  // その色の呪文が4枚以上ある場合は3色目として大文字で添える（例: BGU）。
+  // 表示用デッキカラー（17Lands新ルール準拠）。主色（唱えるカード4枚
+  // 以上）を大文字、タッチ色を小文字で添える（例: BGu、BGU）。
+  // 混色は源の多い側を選び、起動能力色は専用土地がある場合だけタッチ。
   displayPair: string;
   record: string;
   spells: number;
@@ -392,26 +395,97 @@ export function analyze(
     if (r !== undefined) side.push([r, n]);
   }
 
-  const colorCounts: Record<string, number> = {};
+  // デッキカラー分類（17Lands公式ブログの新ルール準拠）。
+  // 1. 混色（ハイブリッド）は土地源の多い側の色を1つ選んで数える。
+  //    使う予定の無い色がタッチとして現れるのを防ぐ。
+  // 2. 起動能力の色（色固有性にだけある色）は、その色の土地源がある
+  //    場合だけタッチとして数え、主色にはならない。
+  // 3. タッチ色は、その色の最大ピップ数を土地源で賄える場合だけ数える。
+  //    土地以外の源は数えない（マナ源集計と同じ方針）。
+  // 主色は唱えるのに必要なカード4枚以上、タッチは3枚以下。
+  const castCounts: Record<string, number> = {};
+  const maxPips: Record<string, number> = {};
+  const requiredTotals: Record<string, number> = {};
   for (const [name, n] of spells) {
-    for (const c of PRE.cards[name]?.colors ?? "") {
-      colorCounts[c] = (colorCounts[c] ?? 0) + n;
+    const req = manaRequirementsOf(PRE.cards[name]?.cost);
+    for (const c of "WUBRG") {
+      if ((req.required[c] ?? 0) > 0) {
+        requiredTotals[c] = (requiredTotals[c] ?? 0) + n;
+      }
     }
   }
-  const top2 = Object.keys(colorCounts)
-    .sort((a, b) => (colorCounts[b] ?? 0) - (colorCounts[a] ?? 0))
-    .slice(0, 2);
-  const pair = top2.sort((a, b) => "WUBRG".indexOf(a) - "WUBRG".indexOf(b)).join("");
-  // 表示用デッキカラー: 主色ペア以外の色は、呪文3枚以下ならタッチとして
-  // 小文字（BGu）、4枚以上なら3色目として大文字（BGU）で添える。
-  const extraColors = Object.keys(colorCounts)
-    .filter((c) => !pair.includes(c))
+  for (const [name, n] of spells) {
+    const info = PRE.cards[name];
+    const req = manaRequirementsOf(info?.cost);
+    const demand: Record<string, number> = {};
+    for (const c of "WUBRG") {
+      if ((req.required[c] ?? 0) > 0) demand[c] = req.required[c] ?? 0;
+    }
+    for (const [key, count] of Object.entries(req.alternative)) {
+      const parts = key.split("/");
+      if (parts.length !== 2 || !parts.every((p) => "WUBRG".includes(p))) {
+        continue; // ファイレクシア／2色混成は色を要求しない
+      }
+      // 混色は土地源の多い側を選ぶ。同数なら必須カードの多い側。
+      const [a, b] = parts as [string, string];
+      const score = (c: string) =>
+        (manaSources[c] ?? 0) * 1000 + (requiredTotals[c] ?? 0);
+      const chosen = score(a) >= score(b) ? a : b;
+      demand[chosen] = (demand[chosen] ?? 0) + count;
+    }
+    if (Object.keys(demand).length === 0) {
+      // コストから色が読めない呪文は colors をそのまま数える。
+      for (const c of info?.colors ?? "") {
+        if ("WUBRG".includes(c)) demand[c] = 1;
+      }
+    }
+    for (const [c, pips] of Object.entries(demand)) {
+      castCounts[c] = (castCounts[c] ?? 0) + n;
+      maxPips[c] = Math.max(maxPips[c] ?? 0, pips);
+    }
+  }
+  const byCountThenColor = (a: string, b: string) =>
+    (castCounts[b] ?? 0) - (castCounts[a] ?? 0) ||
+    "WUBRG".indexOf(a) - "WUBRG".indexOf(b);
+  const castColors = Object.keys(castCounts).sort(byCountThenColor);
+  const mainColors = castColors.filter((c) => (castCounts[c] ?? 0) >= 4);
+  // タッチ色は土地源で最大ピップを賄える場合だけ数える。
+  const splashColors = castColors.filter(
+    (c) =>
+      (castCounts[c] ?? 0) <= 3 && (manaSources[c] ?? 0) >= (maxPips[c] ?? 0),
+  );
+  // 起動能力の色: 色固有性にあり、唱える色にも土地の produced_mana にも
+  // 無い色。その色の土地源がある場合だけタッチとして数える。
+  const abilitySplash = new Set<string>();
+  const deckCards: [string, number][] = [
+    ...spells,
+    ...Object.entries(landNames),
+  ];
+  for (const [name] of deckCards) {
+    const info = PRE.cards[name];
+    if (!info) continue;
+    for (const c of info.identity ?? "") {
+      if (!"WUBRG".includes(c)) continue;
+      if ((castCounts[c] ?? 0) > 0) continue;
+      if ((info.colors ?? "").includes(c)) continue;
+      if ((info.produced_mana ?? "").includes(c)) continue;
+      if ((manaSources[c] ?? 0) > 0) abilitySplash.add(c);
+    }
+  }
+  // 統計比較の主色ペアは主色の上位2色。主色が足りなければ
+  // 唱えるカードの多い色で補う。
+  const pairColors = [...mainColors, ...castColors.filter((c) => !mainColors.includes(c))]
+    .slice(0, 2)
+    .sort((a, b) => "WUBRG".indexOf(a) - "WUBRG".indexOf(b));
+  const pair = pairColors.join("");
+  const upperColors = (mainColors.length >= 2 ? mainColors : pairColors)
+    .slice()
+    .sort((a, b) => "WUBRG".indexOf(a) - "WUBRG".indexOf(b));
+  const lowerColors = [...new Set([...splashColors, ...abilitySplash])]
+    .filter((c) => !upperColors.includes(c))
     .sort((a, b) => "WUBRG".indexOf(a) - "WUBRG".indexOf(b));
   const displayPair =
-    pair +
-    extraColors
-      .map((c) => ((colorCounts[c] ?? 0) <= 3 ? c.toLowerCase() : c))
-      .join("");
+    upperColors.join("") + lowerColors.map((c) => c.toLowerCase()).join("");
   const tmpl = PRE.templates[pair];
   const wr = PRE.archetype_wr[pair];
 
