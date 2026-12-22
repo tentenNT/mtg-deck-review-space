@@ -431,9 +431,24 @@ describe("自動判定", () => {
   });
 
   test("生成失敗時は保存せず、再試行で成功する", async () => {
-    inferenceFails = true;
-    const r1 = await judgeDraft(ctx, judgeArgs());
-    expect(r1.ok).toBe(false);
+    const logs: string[] = [];
+    const origError = console.error;
+    console.error = (...a: unknown[]) => logs.push(a.join(" "));
+    try {
+      inferenceFails = true;
+      const r1 = await judgeDraft(ctx, judgeArgs());
+      expect(r1.ok).toBe(false);
+      // 内部エラーの詳細は画面へ出さず、サーバーログへ残す
+      expect(r1.error).not.toContain("inference failed");
+      const failure = logs
+        .map((l) => JSON.parse(l))
+        .find((l) => l.event === "inference_failure");
+      expect(failure?.errorMessage).toBe("inference failed");
+      expect(failure?.draftId).toBe(judgeArgs().draftId);
+      expect(failure?.force).toBe(false);
+    } finally {
+      console.error = origError;
+    }
     expect(judgments.size).toBe(0);
     expect(reviews.length).toBe(0);
     inferenceFails = false;
