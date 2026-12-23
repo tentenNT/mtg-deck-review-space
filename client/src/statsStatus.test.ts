@@ -61,6 +61,8 @@ describe("summarizeStats", () => {
     expect(s.headline).toBe("未取得1項目");
     expect(s.oldestFetchedAt).toBe("");
     expect(s.unfetched).toHaveLength(1);
+    // 一部未取得では単一日付で代表させない
+    expect(s.sourceLine).toBe("データ: 17Lands（一部未取得・取得日は項目ごとに表示）");
   });
 
   test("全項目未取得", () => {
@@ -91,9 +93,61 @@ describe("summarizeStats", () => {
         ],
       }),
     );
-    expect(s.headline).toBe("失敗1項目（前回データを保持）");
+    expect(s.headline).toBe("失敗1項目（前回データ保持1項目）");
     expect(s.failed).toHaveLength(1);
+    expect(s.failedWithCache).toHaveLength(1);
+    expect(s.failedWithoutCache).toHaveLength(0);
+    expect(s.unfetched).toHaveLength(0);
     expect(s.oldestFetchedAt).toBe("2026-12-22T20:46:58Z");
+    // 失敗がある場合は単一日付で代表させない
+    expect(s.sourceLine).toBe("データ: 17Lands（一部取得失敗・取得日は項目ごとに表示）");
+  });
+
+  test("全項目が初回取得失敗: 未取得とは表示しない", () => {
+    const s = summarizeStats(
+      status({
+        items: [
+          { key: "a", label: "a", state: "error", fetchedAt: "", attemptedAt: "2026-12-23T20:46:58Z", error: "HTTP 403" },
+          { key: "b", label: "b", state: "error", fetchedAt: "", attemptedAt: "2026-12-23T20:46:58Z", error: "HTTP 403" },
+        ],
+      }),
+    );
+    expect(s.headline).toBe("17Lands統計の取得に失敗しました（保持データなし）");
+    expect(s.unfetched).toHaveLength(0);
+    expect(s.failed).toHaveLength(2);
+    expect(s.failedWithoutCache).toHaveLength(2);
+    expect(s.sourceLine).toBe("データ: 17Lands（取得失敗・保持データなし）");
+  });
+
+  test("一部初回失敗+一部取得済み: 失敗を優先し保持データなしを区別", () => {
+    const s = summarizeStats(
+      status({
+        items: [
+          ok("a", "2026-12-23T20:46:58Z"),
+          { key: "b", label: "b", state: "error", fetchedAt: "", attemptedAt: "2026-12-23T20:47:58Z", error: "HTTP 500" },
+          { key: "c", label: "c", state: "unfetched", fetchedAt: "", attemptedAt: "", error: "" },
+        ],
+      }),
+    );
+    expect(s.headline).toBe("失敗1項目（保持データなし1項目）／未取得1項目");
+    expect(s.failedWithoutCache).toHaveLength(1);
+    expect(s.unfetched).toHaveLength(1);
+    expect(s.sourceLine).toBe("データ: 17Lands（一部取得失敗・未取得、取得日は項目ごとに表示）");
+  });
+
+  test("前回キャッシュありで再取得失敗と初回失敗が混在", () => {
+    const s = summarizeStats(
+      status({
+        items: [
+          { key: "a", label: "a", state: "error", fetchedAt: "2026-12-22T20:46:58Z", attemptedAt: "2026-12-23T20:46:58Z", error: "HTTP 500" },
+          { key: "b", label: "b", state: "error", fetchedAt: "", attemptedAt: "2026-12-23T20:47:58Z", error: "HTTP 500" },
+        ],
+      }),
+    );
+    expect(s.headline).toBe("失敗2項目（保持データなし1項目・前回データ保持1項目）");
+    expect(s.failedWithCache).toHaveLength(1);
+    expect(s.failedWithoutCache).toHaveLength(1);
+    expect(s.oldestFetchedAt).toBe("");
   });
 
   test("取得中は見出しが取得中", () => {
@@ -140,6 +194,17 @@ describe("itemLine", () => {
     });
     expect(line).toContain("前回 2026-12-23 05:48 JST");
     expect(line).toContain("HTTP 403");
+  });
+  test("初回取得失敗項目は未取得と言わない", () => {
+    const line = itemLine({
+      key: "b",
+      label: "環境速度",
+      state: "error",
+      fetchedAt: "",
+      attemptedAt: "2026-12-23T20:48:21Z",
+      error: "HTTP 403",
+    });
+    expect(line).toBe("環境速度: 取得失敗（保持データなし: HTTP 403）");
   });
   test("未取得項目", () => {
     expect(

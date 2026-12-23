@@ -606,7 +606,7 @@ function StatsPanel() {
         setNotice(
           failed.length === 0
             ? "17Lands統計を取得しました。"
-            : `取得が完了しましたが、${failed.length}項目が失敗または未取得です（前回データを保持しています）。`,
+            : `取得が完了しましたが、${failed.length}項目が失敗または未取得です。項目ごとの状態を確認してください。`,
         );
       }
       void queryClient.invalidateQueries({ queryKey: ["statsStatus"] });
@@ -646,6 +646,11 @@ function StatsPanel() {
         {data && summary && (
           <>
             <p className="text-[var(--dim)]">{summary.sourceLine}</p>
+            {summary.failedWithoutCache.length > 0 && !data.fetching && (
+              <p className="mt-1">
+                取得に失敗し、保持データがない項目があります。判定は既存データで続けられます。
+              </p>
+            )}
             {summary.unfetched.length > 0 && !data.fetching && (
               <p className="mt-1">
                 未取得の項目があります。判定は既存データで続けられますが、下のボタンで取得できます。
