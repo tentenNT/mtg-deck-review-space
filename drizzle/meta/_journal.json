@@ -50,6 +50,13 @@
       "when": 1797860000000,
       "tag": "0007_add_mock_decks",
       "breakpoints": true
+    },
+    {
+      "idx": 7,
+      "version": "6",
+      "when": 1798057286692,
+      "tag": "0008_add_stats_cache",
+      "breakpoints": true
     }
   ]
 }

@@ -93,3 +93,24 @@ export const draftCache = sqliteTable("draft_cache", {
     .notNull()
     .$defaultFn(() => new Date()),
 });
+
+// 17Lands統計（カード評価・アーキタイプ別勝率・環境速度）のキャッシュ。
+// 1行=1取得単位（key 例: card_all / card_RG / color_ratings / play_draw）。
+// 取得は明示操作時のみで、判定時はこのテーブルを読むだけにする。
+// payload_json は検証済みJSON本文。取得失敗時は前回分を保持し、
+// state/error/attempted_at だけを更新する。
+// key='__claim__' の行は取得全体の単一実行の主張とクールダウン判定に使う
+// （attempted_at が直近の取得開始時刻、state が fetching/idle/error）。
+export const statsCache = sqliteTable("stats_cache", {
+  key: text("key").primaryKey(),
+  payloadJson: text("payload_json").notNull().default(""),
+  // 最後に取得に成功した時刻。未取得なら null。
+  fetchedAt: integer("fetched_at", { mode: "timestamp_ms" }),
+  // 最後に取得を試みた時刻（成功・失敗を問わない）。
+  attemptedAt: integer("attempted_at", { mode: "timestamp_ms" })
+    .notNull()
+    .$defaultFn(() => new Date()),
+  // 'ok' | 'error' | 'fetching' | 'idle'（claim行のみ fetching/idle）
+  state: text("state").notNull().default("idle"),
+  error: text("error").notNull().default(""),
+});
