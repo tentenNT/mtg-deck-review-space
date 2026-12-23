@@ -8,6 +8,7 @@ import {
   STATS_ITEMS,
   STATS_REQUEST_INTERVAL_MS,
   StatsFetchError,
+  validateStatsPayload,
   type StatsDeps,
 } from "./stats";
 
@@ -100,10 +101,24 @@ function cardPayload() {
     })),
   };
 }
+// 実際の /color_ratings/data 形式: summary行（short_nameが数値）＋
+// 単色・2色10アーキタイプ・スプラッシュ・3色の個別行。
+function colorPayload(): unknown[] {
+  const pairs = ["WU", "UB", "BR", "RG", "WG", "WB", "UR", "BG", "WR", "UG"];
+  return [
+    { is_summary: true, color_name: "All Decks", short_name: 0, wins: 267341, games: 485481 },
+    { is_summary: true, color_name: "Two-color", short_name: 2, wins: 140724, games: 250885 },
+    { is_summary: false, color_name: "Mono White", short_name: "W", wins: 100, games: 200 },
+    ...pairs.map((pair) => ({
+      is_summary: false, color_name: pair, short_name: pair, wins: 550, games: 1000,
+    })),
+    { is_summary: false, color_name: "RG splash", short_name: "RG+", wins: 60, games: 100 },
+    { is_summary: false, color_name: "WUB", short_name: "WUB", wins: 40, games: 80 },
+  ];
+}
 function payloadFor(path: string): unknown {
   if (path.startsWith("/api/card_data")) return cardPayload();
-  if (path.startsWith("/color_ratings"))
-    return Array.from({ length: 12 }, () => ({ short_name: "RG", wins: 10, games: 20 }));
+  if (path.startsWith("/color_ratings")) return colorPayload();
   return {
     data: [
       { expansion: "TRK", event_type: "PremierDraft", average_game_length: 8.63, sample_size: 485481 },
@@ -229,6 +244,71 @@ describe("runFetchStats", () => {
     expect(result.items.find((i) => i.key === "card_all")?.status).toBe("error");
     expect(store.get("card_all")?.payloadJson).toBe(before);
     expect(store.get("card_all")?.fetchedAt?.getTime()).toBe(T0.getTime());
+  });
+
+  test("同時に開始しても一方だけが主張を取得して取得処理を開始する", async () => {
+    let release!: () => void;
+    const gate = new Promise<void>((r) => { release = r; });
+    let first = true;
+    const blocking = deps({
+      fetchJson: async (path) => {
+        fetchedPaths.push(path);
+        if (first) { first = false; await gate; }
+        return payloadFor(path);
+      },
+    });
+    const p1 = runFetchStats(ctx, blocking);
+    // p1が主張を取り、最初の取得で止まるまで進める。
+    await new Promise((r) => setTimeout(r, 0));
+    const loser = await runFetchStats(ctx, deps());
+    expect(loser.started).toBe(false);
+    release();
+    const winner = await p1;
+    expect(winner.started).toBe(true);
+    expect(winner.ok).toBe(true);
+    // 取得リクエストは勝者分だけ（敗者は1件も投げていない）。
+    expect(fetchedPaths).toHaveLength(STATS_ITEMS.length);
+  });
+
+  test("アーキタイプ別勝率の検証: short_name欠落・重複・欠落・不正なwins/gamesを拒否", () => {
+    const item = STATS_ITEMS.find((i) => i.key === "color_ratings")!;
+    expect(() => validateStatsPayload(item, colorPayload())).not.toThrow();
+    const mutate = (fn: (rows: any[]) => void) => {
+      const rows = colorPayload() as any[];
+      fn(rows);
+      return rows;
+    };
+    // short_name欠落（個別行）
+    expect(() => validateStatsPayload(item, mutate((rows) => { delete rows[3].short_name; }))).toThrow();
+    // 不正な識別子
+    expect(() => validateStatsPayload(item, mutate((rows) => { rows[3].short_name = "XX"; }))).toThrow();
+    // 重複
+    expect(() => validateStatsPayload(item, mutate((rows) => { rows.push({ ...rows[3] }); }))).toThrow();
+    // 必須アーキタイプ欠落（RGを除く）
+    expect(() => validateStatsPayload(item, mutate((rows) => {
+      const i = rows.findIndex((r) => r.short_name === "RG");
+      rows.splice(i, 1);
+    }))).toThrow();
+    // wins > games / 負数 / 文字列 / NaN
+    expect(() => validateStatsPayload(item, mutate((rows) => { rows[3].wins = rows[3].games + 1; }))).toThrow();
+    expect(() => validateStatsPayload(item, mutate((rows) => { rows[3].wins = -1; }))).toThrow();
+    expect(() => validateStatsPayload(item, mutate((rows) => { rows[3].games = "1000"; }))).toThrow();
+    expect(() => validateStatsPayload(item, mutate((rows) => { rows[3].wins = NaN; }))).toThrow();
+  });
+
+  test("カード評価のGIH WR検証: 欠落・文字列・NaNを拒否し、nullは許容", () => {
+    const item = STATS_ITEMS.find((i) => i.key === "card_all")!;
+    const withGih = (v: unknown, omit = false) => {
+      const p = cardPayload();
+      if (omit) delete (p.data[0] as any).ever_drawn_win_rate;
+      else (p.data[0] as any).ever_drawn_win_rate = v;
+      return p;
+    };
+    expect(() => validateStatsPayload(item, withGih(0.55))).not.toThrow();
+    expect(() => validateStatsPayload(item, withGih(null))).not.toThrow();
+    expect(() => validateStatsPayload(item, withGih(undefined, true))).toThrow();
+    expect(() => validateStatsPayload(item, withGih("0.55"))).toThrow();
+    expect(() => validateStatsPayload(item, withGih(NaN))).toThrow();
   });
 
   test("未取得状態のステータスは unfetched で取得可能", async () => {

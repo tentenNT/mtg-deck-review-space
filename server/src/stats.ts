@@ -114,22 +114,57 @@ export function validateStatsPayload(item: StatsItemDef, payload: unknown): stri
       if (typeof r.name !== "string" || r.name.trim() === "") {
         throw new StatsFetchError(0, "カード評価に名前の無いレコードがあります");
       }
+      // GIH WRはフィールド自体が必須。サンプル不足のnullは許容するが、
+      // 欠落・文字列・NaNはAPI仕様の変化として拒否する。
+      if (!("ever_drawn_win_rate" in r)) {
+        throw new StatsFetchError(0, "カード評価にGIH WRフィールドの無いレコードがあります");
+      }
       const gih = r.ever_drawn_win_rate;
-      if (gih !== null && gih !== undefined && !isFiniteNumber(gih)) {
+      if (gih !== null && !isFiniteNumber(gih)) {
         throw new StatsFetchError(0, "カード評価のGIH WRが数値ではありません");
       }
     }
     return JSON.stringify(data);
   }
   if (item.kind === "color") {
-    if (!Array.isArray(payload) || payload.length < 10) {
+    // /color_ratings/data は配列（summary行＋個別行）。
+    // - summary行（is_summary）: short_nameが数値の場合があるため識別子検証の
+    //   対象外とし、wins/gamesの妥当性だけを見る。集計の二重計上を避けるため
+    //   アーキタイプ判定には使わない
+    // - 個別行: short_nameは色識別子（"W"単色、"WU"2色、"WU+"スプラッシュ、
+    //   "WUB"3色以上）。単色・3色以上・スプラッシュ行は環境の全体像として
+    //   保存するが、必須とするのは2色10アーキタイプが各1件識別できること
+    // - 個別行のshort_name重複・必須アーキタイプの欠落は、API仕様の変化や
+    //   取得の取り違えとして拒否する
+    if (!Array.isArray(payload) || payload.length < ARCHETYPES.length) {
       throw new StatsFetchError(0, `アーキタイプ別勝率の件数が不足しています（${Array.isArray(payload) ? payload.length : 0}件）`);
     }
+    const seen = new Set<string>();
     for (const row of payload) {
       const r = asRecord(row);
-      if (!isFiniteNumber(r.wins) || !isFiniteNumber(r.games)) {
-        throw new StatsFetchError(0, "アーキタイプ別勝率にwins/gamesの無いレコードがあります");
+      if (
+        !isFiniteNumber(r.wins) || !isFiniteNumber(r.games) ||
+        r.wins < 0 || r.games < 0 || r.wins > r.games
+      ) {
+        throw new StatsFetchError(0, "アーキタイプ別勝率に不正なwins/gamesのレコードがあります");
       }
+      if (r.is_summary) continue;
+      const name = r.short_name;
+      if (
+        typeof name !== "string" ||
+        !/^[WUBRG]+\+?$/.test(name) ||
+        new Set(name.replace("+", "")).size !== name.replace("+", "").length
+      ) {
+        throw new StatsFetchError(0, "アーキタイプ別勝率にshort_nameの無い、または不正なレコードがあります");
+      }
+      if (seen.has(name)) {
+        throw new StatsFetchError(0, `アーキタイプ別勝率にshort_nameの重複があります（${name}）`);
+      }
+      seen.add(name);
+    }
+    const missing = ARCHETYPES.filter((pair) => !seen.has(pair));
+    if (missing.length > 0) {
+      throw new StatsFetchError(0, `アーキタイプ別勝率に必須アーキタイプが欠落しています（${missing.join(",")}）`);
     }
     return JSON.stringify(payload);
   }
