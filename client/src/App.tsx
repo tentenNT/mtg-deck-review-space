@@ -23,6 +23,7 @@ type CardRow,
 } from "./analysis";
 import { parseMarkdownBlocks, type InlineSegment } from "./markdown";
 import { withJudgeRetry } from "./judgeRetry";
+import { cooldownLine, itemLine, summarizeStats } from "./statsStatus";
 import {
   BASIC_NAMES,
   buildMockDeckText,
@@ -581,6 +582,119 @@ function MockTab({ onSaved }: { onSaved: () => void }) {
   );
 }
 
+
+// 17Lands統計キャッシュの状態表示と取得ボタン（Issue #30 第2単位）。
+// 取得は約84秒かかるため、クライアント通信が先に切れることがある。その
+// 場合は取得を再実行せず、状態を再取得して実態を表示する。二重取得は
+// サーバー側のクールダウン24時間と単一実行で防がれている。
+function StatsPanel() {
+  const queryClient = useQueryClient();
+  const [notice, setNotice] = useState("");
+  const status = useQuery({
+    queryKey: ["statsStatus"],
+    queryFn: () => api.getStatsStatus({}),
+    // 取得中は状態を追跡する（通信断の後も実態に追随するため）
+    refetchInterval: (query) => (query.state.data?.fetching ? 5000 : false),
+  });
+  const fetchStats = useMutation({
+    mutationFn: () => api.fetchStats({}),
+    onSuccess: (r) => {
+      if (!r.started) {
+        setNotice(r.error || "クールダウン中のため取得を開始しませんでした。");
+      } else {
+        const failed = r.items.filter((i) => i.status !== "ok");
+        setNotice(
+          failed.length === 0
+            ? "17Lands統計を取得しました。"
+            : `取得が完了しましたが、${failed.length}項目が失敗または未取得です。項目ごとの状態を確認してください。`,
+        );
+      }
+      void queryClient.invalidateQueries({ queryKey: ["statsStatus"] });
+    },
+    onError: (e) => {
+      // 通信が切れてもサーバー側の取得は続いている可能性がある。再実行は
+      // せず、状態を再取得して表示を実態に合わせる。
+      setNotice(
+        `取得の応答を受け取れませんでした（${e instanceof Error ? e.message : String(e)}）。サーバー側で取得が続いている可能性があるため、再実行はせず状態を確認します。`,
+      );
+      void queryClient.invalidateQueries({ queryKey: ["statsStatus"] });
+    },
+  });
+
+  const data = status.data;
+  const summary = data ? summarizeStats(data) : null;
+  const busy = fetchStats.isPending || (data?.fetching ?? false);
+  const canFetch = (data?.canFetch ?? false) && !busy;
+
+  return (
+    <details className="mt-4 rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] p-3">
+      <summary className="min-h-9 cursor-pointer py-1 text-sm font-medium">
+        17Lands統計データ
+        {summary && (
+          <span className="ml-2 text-xs font-normal text-[var(--dim)]">
+            {summary.headline}／{summary.sourceLine}
+          </span>
+        )}
+      </summary>
+      <div className="mt-2 text-sm">
+        {status.isPending && <p className="text-[var(--dim)]">状態を読み込み中…</p>}
+        {status.isError && (
+          <p role="alert" className="text-[var(--danger)]">
+            状態を取得できませんでした。判定は既存データで続けられます。
+          </p>
+        )}
+        {data && summary && (
+          <>
+            <p className="text-[var(--dim)]">{summary.sourceLine}</p>
+            {summary.failedWithoutCache.length > 0 && !data.fetching && (
+              <p className="mt-1">
+                取得に失敗し、保持データがない項目があります。判定は既存データで続けられます。
+              </p>
+            )}
+            {summary.unfetched.length > 0 && !data.fetching && (
+              <p className="mt-1">
+                未取得の項目があります。判定は既存データで続けられますが、下のボタンで取得できます。
+              </p>
+            )}
+            <ul className="mt-2 space-y-0.5 text-xs text-[var(--dim)]">
+              {data.items.map((item) => (
+                <li key={item.key} className={item.state === "error" ? "text-[var(--danger)]" : undefined}>
+                  {itemLine(item)}
+                </li>
+              ))}
+            </ul>
+            <div className="mt-3 flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                disabled={!canFetch}
+                onClick={() => {
+                  setNotice("");
+                  fetchStats.mutate();
+                }}
+                className="min-h-12 rounded-[var(--radius)] bg-[var(--accent)] px-4 py-3 text-base font-bold text-[var(--on-accent)] disabled:opacity-50"
+              >
+                {busy ? "取得中…" : "17Lands統計を取得"}
+              </button>
+              <span className="text-xs text-[var(--dim)]">
+                {busy
+                  ? "取得中です（目安は約1分半）。この画面を閉じてもサーバー側で続きます。"
+                  : data.canFetch
+                    ? "13項目を6秒間隔で取得します（目安は約1分半）。取得は24時間に1回までです。"
+                    : cooldownLine(data, new Date())}
+              </span>
+            </div>
+          </>
+        )}
+        {notice && (
+          <p role="status" className="mt-2 text-sm text-[var(--dim)]">
+            {notice}
+          </p>
+        )}
+      </div>
+    </details>
+  );
+}
+
 function CreateTab({ onSaved }: { onSaved: () => void }) {
   const queryClient = useQueryClient();
   const [record, setRecord] = useState("");
@@ -749,6 +863,8 @@ function CreateTab({ onSaved }: { onSaved: () => void }) {
           {fetchError}
         </p>
       )}
+
+      <StatsPanel />
 
       {fetched?.ok && (
         <div className="mt-4 rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] p-3">
