@@ -39,6 +39,10 @@ export interface CardInfo {
   ata?: number | null;
   play_rate?: number | null;
   arch_gih: Record<string, number>;
+  // 色別GIHの出典（色ペア単位）。全体GIHの gih_source とは独立に管理する。
+  // 統計オーバーレイがある場合のみ入り、取得値で差し替えたペアは "stats"、
+  // 色別統計に無く静的値が残ったペアは "static"。未設定は静的事前計算の値。
+  arch_gih_source?: Record<string, "stats" | "static">;
   power_int: number | null;
   toughness_int: number | null;
   evasion: boolean;
@@ -141,6 +145,8 @@ export interface CardRow {
   count: number;
   info: CardInfo;
   archGih: number | null;
+  // 表示ペアの色別GIHの出典。統計オーバーレイ無し・値なしは null。
+  archGihSource: "stats" | "static" | null;
   inclusion: number;
 }
 
@@ -491,7 +497,7 @@ export function castableOf(
 
 // 静的値へ代替した範囲の注記。項目単位（保持データなし・充足不足）と
 // カード単位（対応付かない・GIH欠落で静的値を使ったカード）を分けて書く。
-function fallbackNoteOf(stats: StatsOverlay, rows: CardRow[]): string {
+function fallbackNoteOf(stats: StatsOverlay, rows: CardRow[], pair: string): string {
   const parts: string[] = [];
   if (stats.fallbackKeys.length > 0) {
     parts.push(
@@ -503,6 +509,14 @@ function fallbackNoteOf(stats: StatsOverlay, rows: CardRow[]): string {
   if (stats.cardAll && staticCards > 0) {
     parts.push(
       `カード評価の一部（デッキ内${staticCards}種）は静的事前計算の数値（カード行に「静的」と表示）`,
+    );
+  }
+  // 色別GIHは全体GIHと出典が独立する。色別統計があってもカード単位で
+  // 欠けていれば静的値が残るため、その範囲を別に明示する。
+  const staticArchCards = rows.filter((r) => r.archGihSource === "static").length;
+  if (stats.cardByPair.has(pair) && staticArchCards > 0) {
+    parts.push(
+      `${pair}GIHの一部（デッキ内${staticArchCards}種）は色別統計に無いため静的事前計算の数値（カード行に「静的」と表示）`,
     );
   }
   return parts.join("。");
@@ -526,16 +540,32 @@ export function analyze(
       // 統計オーバーレイがあるのにカード評価が無い場合は、静的値である
       // ことをカード行でも識別できるよう出典を付ける。
       return stats
-        ? { ...base, gih_n: base.gih_n !== null && base.gih_n > 0 ? base.gih_n : null, gih_source: "static" as const }
+        ? {
+            ...base,
+            gih_n: base.gih_n !== null && base.gih_n > 0 ? base.gih_n : null,
+            gih_source: "static" as const,
+            arch_gih_source: Object.fromEntries(
+              Object.keys(base.arch_gih).map((pair) => [pair, "static" as const]),
+            ),
+          }
         : base;
     }
     const cached = infoCache.get(name);
     if (cached) return cached;
     const row = stats.cardAll?.get(normalize(name));
     const archGih: Record<string, number> = { ...base.arch_gih };
+    // 色別GIHの出典は色ペア・カード単位で独立管理する。色別統計に無い
+    // カードは静的値が残るため、全体GIHが取得値でも色別は静的と分かる
+    // ようにする（取得値のように見せない）。
+    const archGihSource: Record<string, "stats" | "static"> = Object.fromEntries(
+      Object.keys(base.arch_gih).map((pair) => [pair, "static" as const]),
+    );
     for (const [pair, map] of stats.cardByPair) {
       const archRow = map.get(normalize(name));
-      if (archRow && archRow.gih !== null) archGih[pair] = archRow.gih;
+      if (archRow && archRow.gih !== null) {
+        archGih[pair] = archRow.gih;
+        archGihSource[pair] = "stats";
+      }
     }
     // GIHと母数は同じ出典の組で使う。取得値のGIHに静的母数を付けたり、
     // 静的GIHに取得母数を付けたりしない（母集団が異なるため）。
@@ -548,6 +578,7 @@ export function analyze(
             gih_source: "stats",
             iih: iihToPp(row) ?? base.iih,
             arch_gih: archGih,
+            arch_gih_source: archGihSource,
             oh: row.oh,
             gd: row.gd,
             alsa: row.alsa,
@@ -559,6 +590,7 @@ export function analyze(
             gih_n: base.gih_n !== null && base.gih_n > 0 ? base.gih_n : null,
             gih_source: "static",
             arch_gih: archGih,
+            arch_gih_source: archGihSource,
           };
     infoCache.set(name, merged);
     return merged;
@@ -745,6 +777,8 @@ export function analyze(
       count: n,
       info,
       archGih: info.arch_gih[pair] ?? null,
+      archGihSource:
+        info.arch_gih[pair] !== undefined ? (info.arch_gih_source?.[pair] ?? null) : null,
       inclusion: incl[name] ?? 0,
     });
   }
@@ -788,7 +822,15 @@ export function analyze(
   const pairSet = new Set(pair.split(""));
   const toRow = ([nm, n]: [string, number]): CardRow => {
     const info = infoOf(nm) as CardInfo;
-    return { name: nm, count: n, info, archGih: info.arch_gih[pair] ?? null, inclusion: incl[nm] ?? 0 };
+    return {
+      name: nm,
+      count: n,
+      info,
+      archGih: info.arch_gih[pair] ?? null,
+      archGihSource:
+        info.arch_gih[pair] !== undefined ? (info.arch_gih_source?.[pair] ?? null) : null,
+      inclusion: incl[nm] ?? 0,
+    };
   };
   const sideCandidates = side
     .filter(([nm]) => {
@@ -871,7 +913,7 @@ export function analyze(
     formatMeanGih,
     envLines: stats ? environmentLines(stats, pair) : [],
     statsSourceLine: stats ? stats.sourceLine : "",
-    statsFallbackNote: stats ? fallbackNoteOf(stats, rows) : "",
+    statsFallbackNote: stats ? fallbackNoteOf(stats, rows, pair) : "",
     picklogFlags: pick ? pick.flags.map((f) => f.line) : [],
     pick,
     deckSection,
@@ -1174,7 +1216,11 @@ export function buildPacket(a: Analysis): string {
   const gihStr = (info: CardInfo) =>
     `${fmt1(info.gih * 100)}(n=${info.gih_n !== null && info.gih_n !== undefined && info.gih_n > 0 ? info.gih_n : "不明"}${info.gih_source === "static" ? "・静的" : ""})`;
   const rowLine = (row: CardRow, withTags: boolean) => {
-    const ag = row.archGih !== null ? fmt1(row.archGih * 100) : "-";
+    // 色別GIHが静的値のカードは「静的」を付け、全体GIHの出典と混同しない。
+    const ag =
+      row.archGih !== null
+        ? `${fmt1(row.archGih * 100)}${row.archGihSource === "static" ? "(静的)" : ""}`
+        : "-";
     const iih = `${row.info.iih >= 0 ? "+" : ""}${fmt1(row.info.iih)}`;
     const base = `${row.count}x ${dispName(row.name)}|${row.info.cost}|${gihStr(row.info)}|${ag}|${fmt0(row.inclusion * 100)}%|${iih}`;
     return withTags ? `${base}|${[...row.info.roles, ...row.info.synergy].join("+")}` : base;

@@ -283,3 +283,20 @@ export function isStatsStale(
 ): boolean {
   return analysisStamp !== currentStamp;
 }
+
+// モックタブの表示状態。分析は統計キャッシュに追随して自動再計算される
+// 一方、判定文は生成時点の統計に基づく。両者の統計時点が食い違う場合は
+// その旨を画面で明示し、判定の再生成は明示操作でのみ行う。
+export type MockJudgeStatsState =
+  | "no-judge" // 判定が無い（分析のみ表示中）
+  | "matched" // 分析と判定が同じ統計時点
+  | "mismatched"; // 統計更新後、分析だけ新しい統計時点
+
+export function mockJudgeStatsState(
+  judgeStamp: string | null,
+  currentStamp: string | null,
+  hasJudge: boolean,
+): MockJudgeStatsState {
+  if (!hasJudge) return "no-judge";
+  return isStatsStale(judgeStamp, currentStamp) ? "mismatched" : "matched";
+}

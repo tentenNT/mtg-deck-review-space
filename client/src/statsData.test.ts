@@ -6,6 +6,7 @@ import {
   environmentLines,
   iihToPp,
   isStatsStale,
+  mockJudgeStatsState,
   type StatsDataLike,
 } from "./statsData";
 
@@ -305,5 +306,58 @@ describe("部分取得・フォールバックの正確な記録", () => {
     const packet = buildPacket(analyze(DECK, "2勝3敗", "", [], overlay));
     expect(packetSourceLine(packet)).toContain("データ: 17Lands（2026-12-24取得）");
     expect(packetSourceLine("")).toBe("");
+  });
+  test("色別統計の一部カード欠損: 全体GIH取得値でも色別GIHの静的出典を識別する", () => {
+    // fixtureの色別統計には Munitions Enthusiast しか無い。Common Goal は
+    // 全体GIHが取得値（0.62）でも、RG色別GIHは静的値が残る。
+    const overlay = buildStatsOverlay(fixture());
+    const a = analyze(DECK, "", "", [], overlay);
+    const munitions = a.rows.find((r) => r.name === "Munitions Enthusiast");
+    expect(munitions?.info.gih_source).toBe("stats");
+    expect(munitions?.archGih).toBe(0.65);
+    expect(munitions?.archGihSource).toBe("stats");
+    const common = a.rows.find((r) => r.name === "Common Goal");
+    expect(common?.info.gih).toBe(0.62);
+    expect(common?.info.gih_source).toBe("stats");
+    expect(common?.archGih).not.toBeNull();
+    expect(common?.archGihSource).toBe("static");
+    expect(common?.info.arch_gih_source?.RG).toBe("static");
+    const packet = buildPacket(a);
+    // 取得値の色別GIHには表示が付かず、静的な色別GIHだけに「(静的)」が付く。
+    expect(packet).toContain("|65.0|");
+    expect(packet).toMatch(/\|\d+\.\d\(静的\)\|/);
+    expect(packet).toContain("RGGIHの一部（デッキ内");
+    expect(packet).toContain("色別統計に無いため静的事前計算の数値");
+  });
+
+  test("色別統計が一部ペアだけ差し替わる場合もペア単位で出典が分かれる", () => {
+    const data = fixture();
+    // RGの色別統計から Munitions Enthusiast を外し、他ペアは残す。
+    const rg = data.items.find((i) => i.key === "card_RG");
+    if (rg?.cards) rg.cards = [];
+    const overlay = buildStatsOverlay(data);
+    const a = analyze(DECK, "", "", [], overlay);
+    const munitions = a.rows.find((r) => r.name === "Munitions Enthusiast");
+    // 表示ペアRGは静的、他ペア（例WU）は取得値のまま。
+    expect(munitions?.archGihSource).toBe("static");
+    expect(munitions?.info.arch_gih_source?.WU).toBe("stats");
+    expect(munitions?.info.arch_gih.WU).toBe(0.55);
+  });
+
+  test("モックタブの統計時点: 更新前は一致、更新後は不整合、再判定で一致に戻る", () => {
+    const before = buildStatsOverlay(fixture());
+    const after = buildStatsOverlay(
+      fixture({ card_all: { fetchedAt: "2026-12-24T20:47:00.000Z" } }),
+    );
+    // 判定が無い間は分析のみ（不整合表示なし）。
+    expect(mockJudgeStatsState(null, before.stamp, false)).toBe("no-judge");
+    // 判定生成時点と現在の統計が同じなら一致。
+    expect(mockJudgeStatsState(before.stamp, before.stamp, true)).toBe("matched");
+    // 統計更新後は分析だけ新しく、判定は古い統計時点として不整合。
+    expect(mockJudgeStatsState(before.stamp, after.stamp, true)).toBe("mismatched");
+    // 現在の統計で再判定すれば判定の版が進み、一致に戻る。
+    expect(mockJudgeStatsState(after.stamp, after.stamp, true)).toBe("matched");
+    // 未取得（静的）で判定した後に統計を取得した場合も不整合として扱う。
+    expect(mockJudgeStatsState(null, after.stamp, true)).toBe("mismatched");
   });
 });

@@ -24,7 +24,12 @@ type CardRow,
 import { parseMarkdownBlocks, type InlineSegment } from "./markdown";
 import { withJudgeRetry } from "./judgeRetry";
 import { cooldownLine, itemLine, summarizeStats } from "./statsStatus";
-import { buildStatsOverlay, isStatsStale, type StatsOverlay } from "./statsData";
+import {
+  buildStatsOverlay,
+  isStatsStale,
+  mockJudgeStatsState,
+  type StatsOverlay,
+} from "./statsData";
 import {
   BASIC_NAMES,
   buildMockDeckText,
@@ -155,6 +160,9 @@ function MockTab({ onSaved }: { onSaved: () => void }) {
     pickReview: string;
     cached: boolean;
     packet: string;
+    // 判定生成時点の統計の版。分析は統計に追随して自動再計算されるため、
+    // 統計更新後に分析と判定の統計時点が食い違う場合の明示に使う。
+    statsStamp: string | null;
   } | null>(null);
   const [judgeError, setJudgeError] = useState("");
   // 保存失敗の表示（失敗した最新状態は自動保存側が保持し、再試行できる）。
@@ -300,11 +308,24 @@ function MockTab({ onSaved }: { onSaved: () => void }) {
     () => (loaded ? analyze(deckText, MOCK_RECORD, picklogText, [], stats) : null),
     [loaded, deckText, picklogText, stats],
   );
+  // 分析は現在の統計で自動再計算される。判定文が古い統計時点のままなら
+  // 不整合を明示する（判定は自動で再生成しない）。
+  const judgeStatsState = mockJudgeStatsState(
+    judgeResult?.statsStamp ?? null,
+    stats?.stamp ?? null,
+    judgeResult !== null,
+  );
   const total = loaded ? mainTotal(pool, side, basics) : 0;
   const judgeable = loaded && canJudge(pool, side, basics);
 
   const judge = useMutation({
-    mutationFn: (vars: { analysis: Analysis; deckText: string; force: boolean; seq: number }) =>
+    mutationFn: (vars: {
+      analysis: Analysis;
+      deckText: string;
+      force: boolean;
+      seq: number;
+      statsStamp: string | null;
+    }) =>
       withJudgeRetry(vars.force, () =>
         api.judgeDraft({
           draftId,
@@ -327,7 +348,13 @@ function MockTab({ onSaved }: { onSaved: () => void }) {
         return;
       }
       setJudgeError("");
-      setJudgeResult({ judgment: r.judgment, pickReview: r.pickReview, cached: r.cached, packet: r.packet });
+      setJudgeResult({
+        judgment: r.judgment,
+        pickReview: r.pickReview,
+        cached: r.cached,
+        packet: r.packet,
+        statsStamp: vars.statsStamp,
+      });
       void queryClient.invalidateQueries({ queryKey: ["reviews"] });
     },
     onError: (e, vars) => {
@@ -339,7 +366,7 @@ function MockTab({ onSaved }: { onSaved: () => void }) {
   const startJudge = (force: boolean) => {
     if (!analysis || !judgeable) return;
     const seq = judgeGuardRef.current.begin();
-    judge.mutate({ analysis, deckText, force, seq });
+    judge.mutate({ analysis, deckText, force, seq, statsStamp: stats?.stamp ?? null });
   };
 
   const toggleCard = (index: number) => {
@@ -475,6 +502,10 @@ function MockTab({ onSaved }: { onSaved: () => void }) {
             <p className="mt-1">
               カーブ: {analysis.curve.map(([cmc, n]) => `${cmc}:${n}`).join(" ")}
             </p>
+            <p className="mt-1 text-xs text-[var(--dim)]">
+              分析の統計:{" "}
+              {analysis.statsSourceLine || "静的事前計算（17Lands統計は未取得）"}
+            </p>
             {analysis.missingCount > 0 && (
               <p className="mt-1 text-[var(--danger)]">
                 未照合カードが{analysis.missingCount}枚あります（{analysis.missing.join("、")}）。
@@ -555,6 +586,24 @@ function MockTab({ onSaved }: { onSaved: () => void }) {
                   className="mt-2 min-h-11 rounded-[var(--radius)] border border-[var(--accent)] px-4 py-2 text-sm font-bold text-[var(--accent)] disabled:opacity-50"
                 >
                   判定を再試行
+                </button>
+              </div>
+            )}
+            {judgeStatsState === "mismatched" && (
+              <div
+                role="alert"
+                className="mt-2 rounded-[var(--radius)] border border-[var(--danger)] px-3 py-2 text-sm"
+              >
+                <p>
+                  統計が更新されています。表示中の分析は現在の統計による再分析ですが、下の判定文は更新前の統計を使った結果です。判定は自動で再生成していません。
+                </p>
+                <button
+                  type="button"
+                  disabled={!judgeable || judge.isPending}
+                  onClick={() => startJudge(false)}
+                  className="mt-2 min-h-11 rounded-[var(--radius)] border border-[var(--accent)] px-4 py-2 text-sm font-bold text-[var(--accent)] disabled:opacity-50"
+                >
+                  現在の統計で判定する
                 </button>
               </div>
             )}
@@ -1298,7 +1347,10 @@ function CardList({ rows, pair, showInclusion }: { rows: CardRow[]; pair: string
           <div className="mt-0.5 flex flex-wrap gap-x-3 font-mono text-xs text-[var(--dim)]">
             <span>GIH {fmt1(row.info.gih * 100)}%</span>
             <span>
-              {pair}GIH {row.archGih !== null ? `${fmt1(row.archGih * 100)}%` : "—"}
+              {pair}GIH{" "}
+              {row.archGih !== null
+                ? `${fmt1(row.archGih * 100)}%${row.archGihSource === "static" ? "（静的）" : ""}`
+                : "—"}
             </span>
             {showInclusion && <span>採用率 {fmt0(row.inclusion * 100)}%</span>}
             <span>
