@@ -57,6 +57,13 @@
       "when": 1798057286692,
       "tag": "0008_add_stats_cache",
       "breakpoints": true
+    },
+    {
+      "idx": 8,
+      "version": "6",
+      "when": 1798100000000,
+      "tag": "0009_add_judgment_packet",
+      "breakpoints": true
     }
   ]
 }

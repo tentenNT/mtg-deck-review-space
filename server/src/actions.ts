@@ -78,6 +78,8 @@ const reviewSchema = z.object({
   deckSummary: z.string(),
   diffSummary: z.string(),
   reviewDate: z.string(),
+  // 保存済み判定の生成に使ったパケット本文。未保存（旧形式）なら空文字。
+  judgmentPacket: z.string(),
 });
 
 async function ensureSeed(ctx: Ctx): Promise<void> {
@@ -1437,6 +1439,9 @@ const judgeResponse = z.object({
   cached: z.boolean(),
   reviewId: z.number(),
   error: z.string(),
+  // この判定の生成に使ったパケット本文（保存済み判定の根拠表示用）。
+  // パケット保存導入前の判定で材料も一致しない場合は空文字。
+  packet: z.string(),
 });
 type JudgeResult = z.infer<typeof judgeResponse>;
 
@@ -1447,6 +1452,7 @@ const JUDGE_SYSTEM = `あなたはMTGリミテッド（ドラフト）のデッ�
 - 環境速度はデッキのカーブと突き合わせて評価すること。速い環境では2マナ生物など序盤の展開と、7ターン以内に終わる試合で使えない重いカードの割引を重く見る。遅い環境では除去の質とアドバンテージ源を重く見る。平均ターン数だけでなく分布（7ターン以内・11ターン以上の割合）があればそれも根拠にすること
 - カード行の色別GIH（○○GIH）はデッキ分析（構築・組み直し案）の材料にのみ使い、ピックレビューの根拠にしないこと。色別GIHは全体GIHと母数が異なるため、両者を単純比較しないこと。ピックの評価は全体GIHと提示場面の集計に基づくこと
 - 環境プロファイルが無い、または保持データのない項目が静的事前計算で代替されている場合は、その旨を踏まえて断定を弱めること
+- カード行のGIHには母数（n=）が併記される。母数の小さいカードのGIHは割り引いて読むこと。「静的」と付いた行は公開データセット由来の静的事前計算の数値で、17Lands取得値とは母集団・時点が異なるため、取得値の行と単純比較しないこと。n=不明の行は母数が分からないものとして扱うこと
 
 どちらもMarkdownで書くこと。表示側で構造化して描画するため、次の書式を守ること:
 - 見出し（##、###）で話題や評価項目を明確に区切る
@@ -1637,6 +1643,7 @@ async function runJudge(ctx: Ctx, args: JudgeArgs): Promise<JudgeResult> {
     cached: false,
     reviewId: 0,
     error,
+    packet: "",
   });
   const db = ctx.db<typeof schema>();
   const deadline = Date.now() + WAIT_DEADLINE_MS;
@@ -1664,6 +1671,21 @@ async function runJudge(ctx: Ctx, args: JudgeArgs): Promise<JudgeResult> {
     const acceptable =
       row && row.state === "done" && row.judgment && row.packetHash === packetHash && forceSatisfied;
     if (acceptable) {
+      // パケット保存導入前の判定でも、材料（ハッシュ）が一致する場合は
+      // 今回のパケットが当時の根拠そのものなので、補完して保存する。
+      if (!row.packet) {
+        await db
+          .update(schema.judgments)
+          .set({ packet: args.packet })
+          .where(
+            and(
+              eq(schema.judgments.draftId, args.draftId),
+              eq(schema.judgments.deckIndex, args.deckIndex),
+              eq(schema.judgments.generation, row.generation),
+              eq(schema.judgments.createdAt, row.createdAt),
+            ),
+          );
+      }
       const reviewId = await syncReviewForJudgment(
         ctx,
         args,
@@ -1687,6 +1709,7 @@ async function runJudge(ctx: Ctx, args: JudgeArgs): Promise<JudgeResult> {
         cached: true,
         reviewId,
         error: "",
+        packet: row.packet ?? args.packet,
       };
     }
     const claim = await tryClaimJudgment(ctx, args, row);
@@ -1762,6 +1785,9 @@ async function runJudge(ctx: Ctx, args: JudgeArgs): Promise<JudgeResult> {
           state: "done",
           generation: claim.priorGeneration + 1,
           packetHash,
+          // 生成に使ったパケット本文を判定と一緒に保存する。統計更新で
+          // パケットが変わり再生成されても、新旧どちらの根拠も追える。
+          packet: args.packet,
           judgment: out.judgment,
           pickReview: out.pickReview,
           createdAt: completedAt,
@@ -1807,6 +1833,7 @@ async function runJudge(ctx: Ctx, args: JudgeArgs): Promise<JudgeResult> {
         cached: false,
         reviewId,
         error: "",
+        packet: args.packet,
       };
     }
     // 別ワーカーが生成中。完了を待って保存済みの判定を返す。
@@ -1843,6 +1870,17 @@ export const Actions = {
       await ensureSeed(ctx);
       const db = ctx.db<typeof schema>();
       const rows = await db.select().from(schema.reviews).orderBy(desc(schema.reviews.id));
+      // 保存済み判定のパケット本文を履歴へ添える（判定時点の根拠表示用）。
+      const judgmentRows = await db
+        .select({
+          draftId: schema.judgments.draftId,
+          deckIndex: schema.judgments.deckIndex,
+          packet: schema.judgments.packet,
+        })
+        .from(schema.judgments);
+      const packetByKey = new Map(
+        judgmentRows.map((j) => [`${j.draftId}:${j.deckIndex}`, j.packet ?? ""]),
+      );
       return {
         reviews: rows.map((r) => ({
           id: r.id,
@@ -1856,6 +1894,9 @@ export const Actions = {
           deckSummary: r.deckSummary,
           diffSummary: r.diffSummary,
           reviewDate: r.reviewDate,
+          judgmentPacket: r.draftId
+            ? (packetByKey.get(`${r.draftId}:${r.deckIndex}`) ?? "")
+            : "",
         })),
       };
     },
@@ -2109,6 +2150,7 @@ export const Actions = {
           cached: false,
           reviewId: 0,
           error: `メインデッキが40枚未満です（現在${mainCount}枚）。40枚以上に構築してから判定してください。`,
+          packet: "",
         };
       }
       return judgeShared(ctx, args);

@@ -1,10 +1,11 @@
 // Issue #30 第3単位: 統計オーバーレイの整形・差し替え・環境プロファイル。
 import { describe, expect, test } from "bun:test";
-import { analyze, analyzePicks, buildPacket } from "./analysis";
+import { analyze, analyzePicks, buildPacket, packetSourceLine } from "./analysis";
 import {
   buildStatsOverlay,
   environmentLines,
   iihToPp,
+  isStatsStale,
   type StatsDataLike,
 } from "./statsData";
 
@@ -222,7 +223,7 @@ describe("analyze: 統計オーバーレイの差し替え", () => {
       fixture({ play_draw: { state: "error", fetchedAt: "", speedRows: null, error: "HTTP 403" } }),
     );
     const packet = buildPacket(analyze(DECK, "", "", [], overlay));
-    expect(packet).toContain("保持データのない項目（play_draw）は静的事前計算");
+    expect(packet).toContain("分析へ適用できなかった項目（play_draw）は静的事前計算");
     expect(packet).not.toContain("環境速度:");
   });
 
@@ -234,5 +235,75 @@ describe("analyze: 統計オーバーレイの差し替え", () => {
     const pk = analyzePicks(picklog, "RG", false, overlay);
     expect(pk.packTop).toBe(0);
     expect(pk.comparable).toBe(1);
+  });
+});
+
+describe("部分取得・フォールバックの正確な記録", () => {
+  test("アーキタイプ勝率が9/10件なら環境表に使わず、静的代替を明示する", () => {
+    const data = fixture();
+    const color = data.items.find((i) => i.key === "color_ratings");
+    if (color?.colorRows) {
+      color.colorRows = color.colorRows.filter((r) => r.shortName !== "UG");
+    }
+    const overlay = buildStatsOverlay(data);
+    expect(overlay.archetypes).toBeNull();
+    // 取得自体は成功していても、適用できなければ fallback 側に入る。
+    expect(overlay.appliedKeys).not.toContain("color_ratings");
+    expect(overlay.fallbackKeys).toContain("color_ratings");
+    expect(overlay.fallbackNotes.join(" ")).toContain("10件中9件");
+    const packet = buildPacket(analyze(DECK, "2勝3敗", "", [], overlay));
+    expect(packet).toContain("アーキタイプ別勝率は10件中9件のため環境表に使わず");
+    expect(packet).toContain("静的事前計算のアーキタイプ勝率で代替");
+    expect(packet).not.toContain("アーキタイプ別勝率（PremierDraft、勝率降順");
+  });
+
+  test("カード一部欠損: 静的値を使ったカード行に出典が付き、注記にも残る", () => {
+    const overlay = buildStatsOverlay(fixture());
+    const a = analyze(DECK, "", "", [], overlay);
+    const dathon = a.rows.find((r) => r.name === "Dathon and Picard at El-Adrel");
+    // GIHがnullのカードは静的値で、母数も静的母数（混ぜない）。
+    expect(dathon?.info.gih_source).toBe("static");
+    const munitions = a.rows.find((r) => r.name === "Munitions Enthusiast");
+    expect(munitions?.info.gih_source).toBe("stats");
+    expect(munitions?.info.gih_n).toBe(10000);
+    const packet = buildPacket(a);
+    expect(packet).toContain("60.0(n=10000)");
+    expect(packet).toMatch(/\(n=\d+・静的\)/);
+    expect(packet).toContain("カード評価の一部（デッキ内1種）は静的事前計算の数値");
+  });
+
+  test("母数が取れない取得値はn=不明と明示し、静的母数を付けない", () => {
+    const data = fixture();
+    const all = data.items.find((i) => i.key === "card_all");
+    if (all?.cards) {
+      all.cards = all.cards.map((c) =>
+        c.name === "Munitions Enthusiast" ? { ...c, gihN: null } : c,
+      );
+    }
+    const overlay = buildStatsOverlay(data);
+    const a = analyze(DECK, "", "", [], overlay);
+    const munitions = a.rows.find((r) => r.name === "Munitions Enthusiast");
+    expect(munitions?.info.gih).toBe(0.6);
+    expect(munitions?.info.gih_n).toBeNull();
+    expect(buildPacket(a)).toContain("60.0(n=不明)");
+  });
+
+  test("統計の版判定: 更新前後・未取得との食い違いを検出する", () => {
+    const before = buildStatsOverlay(fixture());
+    const after = buildStatsOverlay(
+      fixture({ card_all: { fetchedAt: "2026-12-24T20:47:00.000Z" } }),
+    );
+    expect(isStatsStale(before.stamp, before.stamp)).toBe(false);
+    expect(isStatsStale(before.stamp, after.stamp)).toBe(true);
+    expect(isStatsStale(null, after.stamp)).toBe(true);
+    expect(isStatsStale(before.stamp, null)).toBe(true);
+    expect(isStatsStale(null, null)).toBe(false);
+  });
+
+  test("packetSourceLine: 保存済みパケットから出典行を取り出す", () => {
+    const overlay = buildStatsOverlay(fixture());
+    const packet = buildPacket(analyze(DECK, "2勝3敗", "", [], overlay));
+    expect(packetSourceLine(packet)).toContain("データ: 17Lands（2026-12-24取得）");
+    expect(packetSourceLine("")).toBe("");
   });
 });

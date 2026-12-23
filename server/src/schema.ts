@@ -51,8 +51,12 @@ export const judgments = sqliteTable(
     // この値で「呼び出し開始後に別ワーカーが生成を完了したか」を識別する
     // （再生成結果が前回と同文でも完了を認識できるため）。
     generation: integer("generation").notNull().default(0),
-    // 判定時点のパケットのハッシュ（参照用。再生成の条件には使わない）。
+    // 判定時点のパケットのハッシュ（材料の同一性判定に使う）。
     packetHash: text("packet_hash").notNull().default(""),
+    // 判定生成に使ったパケット本文。統計更新でパケットが変わっても、
+    // 保存済み判定の根拠（出典・統計取得日・数値）を当時のまま追える。
+    // パケット保存導入前の判定は null（旧形式）。
+    packet: text("packet"),
     judgment: text("judgment").notNull().default(""),
     pickReview: text("pick_review").notNull().default(""),
     createdAt: integer("created_at", { mode: "timestamp_ms" })

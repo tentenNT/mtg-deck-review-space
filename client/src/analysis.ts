@@ -24,7 +24,13 @@ export interface CardInfo {
   // Scryfall Tagger の oracle タグ原文（roles / synergy の算出元）。
   tagger: string[];
   gih: number;
-  gih_n: number;
+  // GIHの母数（引いた試合数）。取得できない場合は null（不明）。
+  // 動的（17Lands取得値、PremierDraft全期間）と静的（公開データセット
+  // PremierDraftCombined、カタログ時点）では母集団が異なるため、
+  // gih_source と併せて読み、混同しないこと。
+  gih_n: number | null;
+  // GIHの出典。未設定は静的事前計算の値。
+  gih_source?: "stats" | "static";
   iih: number;
   // 17Lands取得値で差し替えた場合のみ入る（静的事前計算には無い）。
   oh?: number | null;
@@ -483,6 +489,25 @@ export function castableOf(
   return chosenHalf(cost, manaSources, {}).castable;
 }
 
+// 静的値へ代替した範囲の注記。項目単位（保持データなし・充足不足）と
+// カード単位（対応付かない・GIH欠落で静的値を使ったカード）を分けて書く。
+function fallbackNoteOf(stats: StatsOverlay, rows: CardRow[]): string {
+  const parts: string[] = [];
+  if (stats.fallbackKeys.length > 0) {
+    parts.push(
+      `分析へ適用できなかった項目（${stats.fallbackKeys.join(", ")}）は静的事前計算（${PRE.dataset} カタログ${PRE.catalog}）の数値で代替`,
+    );
+  }
+  parts.push(...stats.fallbackNotes);
+  const staticCards = rows.filter((r) => r.info.gih_source === "static").length;
+  if (stats.cardAll && staticCards > 0) {
+    parts.push(
+      `カード評価の一部（デッキ内${staticCards}種）は静的事前計算の数値（カード行に「静的」と表示）`,
+    );
+  }
+  return parts.join("。");
+}
+
 export function analyze(
   deckText: string,
   record: string,
@@ -497,7 +522,13 @@ export function analyze(
   const infoOf = (name: string): CardInfo | undefined => {
     const base = PRE.cards[name];
     if (!base) return undefined;
-    if (!stats?.cardAll && (!stats || stats.cardByPair.size === 0)) return base;
+    if (!stats?.cardAll && (!stats || stats.cardByPair.size === 0)) {
+      // 統計オーバーレイがあるのにカード評価が無い場合は、静的値である
+      // ことをカード行でも識別できるよう出典を付ける。
+      return stats
+        ? { ...base, gih_n: base.gih_n !== null && base.gih_n > 0 ? base.gih_n : null, gih_source: "static" as const }
+        : base;
+    }
     const cached = infoCache.get(name);
     if (cached) return cached;
     const row = stats.cardAll?.get(normalize(name));
@@ -506,20 +537,29 @@ export function analyze(
       const archRow = map.get(normalize(name));
       if (archRow && archRow.gih !== null) archGih[pair] = archRow.gih;
     }
-    const merged: CardInfo = row
-      ? {
-          ...base,
-          gih: row.gih ?? base.gih,
-          gih_n: row.gihN ?? base.gih_n,
-          iih: iihToPp(row) ?? base.iih,
-          arch_gih: archGih,
-          oh: row.oh,
-          gd: row.gd,
-          alsa: row.alsa,
-          ata: row.ata,
-          play_rate: row.playRate,
-        }
-      : { ...base, arch_gih: archGih };
+    // GIHと母数は同じ出典の組で使う。取得値のGIHに静的母数を付けたり、
+    // 静的GIHに取得母数を付けたりしない（母集団が異なるため）。
+    const merged: CardInfo =
+      row && row.gih !== null
+        ? {
+            ...base,
+            gih: row.gih,
+            gih_n: row.gihN,
+            gih_source: "stats",
+            iih: iihToPp(row) ?? base.iih,
+            arch_gih: archGih,
+            oh: row.oh,
+            gd: row.gd,
+            alsa: row.alsa,
+            ata: row.ata,
+            play_rate: row.playRate,
+          }
+        : {
+            ...base,
+            gih_n: base.gih_n !== null && base.gih_n > 0 ? base.gih_n : null,
+            gih_source: "static",
+            arch_gih: archGih,
+          };
     infoCache.set(name, merged);
     return merged;
   };
@@ -831,10 +871,7 @@ export function analyze(
     formatMeanGih,
     envLines: stats ? environmentLines(stats, pair) : [],
     statsSourceLine: stats ? stats.sourceLine : "",
-    statsFallbackNote:
-      stats && stats.fallbackKeys.length > 0
-        ? `保持データのない項目（${stats.fallbackKeys.join(", ")}）は静的事前計算（${PRE.dataset} カタログ${PRE.catalog}）の数値で代替`
-        : "",
+    statsFallbackNote: stats ? fallbackNoteOf(stats, rows) : "",
     picklogFlags: pick ? pick.flags.map((f) => f.line) : [],
     pick,
     deckSection,
@@ -1128,11 +1165,18 @@ export function buildPacket(a: Analysis): string {
     `サインポスト: [${a.signposts.map((s) => `'${s}'`).join(", ")}]（保有: [${a.haveSignposts.map((s) => `'${s}'`).join(", ")}]）`,
   );
   L.push("フラグ: " + (a.flags.length ? a.flags.join(" / ") : "なし"));
-  L.push(`## カード（GIH昇順） 日本語名(英語名)|cost|GIH|${a.pair}GIH（色別・デッキ分析用）|採用率|IIH|tags`);
+  L.push(
+    `## カード（GIH昇順） 日本語名(英語名)|cost|GIH(n=母数)|${a.pair}GIH（色別・デッキ分析用）|採用率|IIH|tags`,
+  );
+  // GIHは母数と出典を併記する。取得値の母数（PremierDraft全期間）と
+  // 静的値の母数（公開データセット、カタログ時点）は母集団が異なるため、
+  // 静的値には「静的」を付け、母数が取れない場合は「n=不明」と明示する。
+  const gihStr = (info: CardInfo) =>
+    `${fmt1(info.gih * 100)}(n=${info.gih_n !== null && info.gih_n !== undefined && info.gih_n > 0 ? info.gih_n : "不明"}${info.gih_source === "static" ? "・静的" : ""})`;
   const rowLine = (row: CardRow, withTags: boolean) => {
     const ag = row.archGih !== null ? fmt1(row.archGih * 100) : "-";
     const iih = `${row.info.iih >= 0 ? "+" : ""}${fmt1(row.info.iih)}`;
-    const base = `${row.count}x ${dispName(row.name)}|${row.info.cost}|${fmt1(row.info.gih * 100)}|${ag}|${fmt0(row.inclusion * 100)}%|${iih}`;
+    const base = `${row.count}x ${dispName(row.name)}|${row.info.cost}|${gihStr(row.info)}|${ag}|${fmt0(row.inclusion * 100)}%|${iih}`;
     return withTags ? `${base}|${[...row.info.roles, ...row.info.synergy].join("+")}` : base;
   };
   const rowLines = a.rows.map((row) => rowLine(row, true));
@@ -1142,11 +1186,11 @@ export function buildPacket(a: Analysis): string {
   );
   const sideLines = a.sideCandidates.map(
     (row) =>
-      `${row.count}x ${dispName(row.name)}|${row.info.cost}|${fmt1(row.info.gih * 100)}|${row.info.roles.join("+")}`,
+      `${row.count}x ${dispName(row.name)}|${row.info.cost}|${gihStr(row.info)}|${row.info.roles.join("+")}`,
   );
   const splashLines = a.splashCandidates.map(
     (row) =>
-      `${row.count}x ${dispName(row.name)}|${row.info.cost}|${fmt1(row.info.gih * 100)}|${row.info.roles.join("+")}`,
+      `${row.count}x ${dispName(row.name)}|${row.info.cost}|${gihStr(row.info)}|${row.info.roles.join("+")}`,
   );
   // ピックセクション: 集計行（見出し・集計・除去場面）＋旗最大8行（機械判定の一次選別）。
   // 文字数削減では旗行を先に落とせるよう、集計行と旗行を分けて持つ。
@@ -1339,4 +1383,12 @@ export function createLatestRequestGuard(): LatestRequestGuard {
     },
     isCurrent: (s: number) => s === seq,
   };
+}
+
+// 保存済み判定パケットから出典行（データ行）を取り出す。履歴で
+// 「判定時点の統計」を表示するために使う。パケット未保存なら空文字。
+export function packetSourceLine(packet: string): string {
+  if (!packet) return "";
+  const line = packet.split("\n").find((l) => l.startsWith("データ:"));
+  return line ?? "";
 }

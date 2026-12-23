@@ -14,6 +14,7 @@ type JudgmentRow = {
   state: string;
   generation: number;
   packetHash: string;
+  packet?: string | null;
   judgment: string;
   pickReview: string;
   createdAt: Date;
@@ -96,6 +97,20 @@ function fakeDb() {
   return {
     select: () => ({
       from: (table: unknown) => ({
+        orderBy: async () => {
+          if (table === schema.reviews) return [...reviews].sort((a, b) => b.id - a.id).map((r) => ({ ...r }));
+          if (table === schema.judgments) return [...judgments.values()].map((r) => ({ ...r }));
+          return [];
+        },
+        then: (resolve: (x: any[]) => void) => {
+          const rows =
+            table === schema.judgments
+              ? [...judgments.values()].map((r) => ({ ...r }))
+              : table === schema.reviews
+                ? reviews.map((r) => ({ ...r }))
+                : [];
+          resolve(rows);
+        },
         where: (cond: any) => {
           const m = extractEqPairs(cond);
           const compute = async (): Promise<any[]> => {
@@ -111,6 +126,7 @@ function fakeDb() {
             if (table === schema.reviews) {
               return reviews.filter((r) => matches(r, m)).map((r) => ({ ...r }));
             }
+            if (table === schema.meta) return [{ key: "seeded_v1", value: "1" }];
             return [];
           };
           const p = compute();
@@ -650,5 +666,51 @@ describe("自動判定", () => {
     expect(reviews.length).toBe(1);
     expect(reviews[0]!.judgment).toBe(row.judgment);
     expect(judgments.get(`${DRAFT_ID}:2`)!.judgment).toBe(row.judgment);
+  });
+
+  test("判定パケット本文を保存し、応答と履歴に添える", async () => {
+    const packet = "データ: 17Lands（2026-12-24取得）\n判定パケット本文";
+    const r = await judgeDraft(ctx, judgeArgs({ packet }));
+    expect(r.ok).toBe(true);
+    expect(r.packet).toBe(packet);
+    expect(judgments.get(`${DRAFT_ID}:2`)!.packet).toBe(packet);
+    const list = await (Actions as any).listReviews.handler(ctx, {});
+    expect(list.reviews[0].judgmentPacket).toBe(packet);
+    // 再入力（キャッシュ）でも保存済みパケットが返る。
+    const r2 = await judgeDraft(ctx, judgeArgs({ packet }));
+    expect(r2.cached).toBe(true);
+    expect(r2.packet).toBe(packet);
+    expect(inferenceCalls).toBe(1);
+  });
+
+  test("統計更新でパケットが変われば再生成し、新しいパケットを保存する", async () => {
+    const r1 = await judgeDraft(ctx, judgeArgs({ packet: "データ: 17Lands（2026-12-24取得）\n旧パケット" }));
+    const r2 = await judgeDraft(ctx, judgeArgs({ packet: "データ: 17Lands（2026-12-25取得）\n新パケット" }));
+    expect(r1.packet).toContain("2026-12-24");
+    expect(r2.cached).toBe(false);
+    expect(r2.packet).toContain("2026-12-25");
+    expect(judgments.get(`${DRAFT_ID}:2`)!.packet).toBe(r2.packet);
+    expect(inferenceCalls).toBe(2);
+  });
+
+  test("パケット未保存の旧判定は、材料一致時にパケットを補完する", async () => {
+    const packet = "データ: 17Lands（2026-12-24取得）\n旧形式のパケット";
+    judgments.set(`${DRAFT_ID}:2`, {
+      draftId: DRAFT_ID,
+      deckIndex: 2,
+      state: "done",
+      generation: 3,
+      packetHash: packetHashOf(packet),
+      packet: null,
+      judgment: "旧判定文。".repeat(12),
+      pickReview: "旧ピックレビュー。".repeat(12),
+      createdAt: new Date(),
+    });
+    const r = await judgeDraft(ctx, judgeArgs({ packet }));
+    expect(r.ok).toBe(true);
+    expect(r.cached).toBe(true);
+    expect(r.packet).toBe(packet);
+    expect(judgments.get(`${DRAFT_ID}:2`)!.packet).toBe(packet);
+    expect(inferenceCalls).toBe(0);
   });
 });

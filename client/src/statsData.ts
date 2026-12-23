@@ -64,9 +64,16 @@ export interface StatsOverlay {
   speed: SpeedProfile | null;
   // 出典行（第2単位の表示方針と統一。揃っていない場合は単一日付で代表させない）
   sourceLine: string;
-  // キャッシュで差し替えられた項目キーと、保持データがなく静的値を使う項目キー
+  // 分析へ実際に適用できた項目キーと、適用できず静的値を使う項目キー。
+  // 取得自体が成功していても、充足度が足りなければ fallback 側に入る
+  // （例: アーキタイプ勝率が9/10件で環境表に使えない場合）。
   appliedKeys: string[];
   fallbackKeys: string[];
+  // 部分取得・充足不足で静的値へ代替した理由（パケット注記用）。
+  fallbackNotes: string[];
+  // 統計の版を識別する文字列（項目ごとの取得日時・状態）。分析時点と
+  // 現在で食い違えば、表示中の分析が古い統計由来だと分かる。
+  stamp: string;
 }
 
 const PAIRS = ["WU", "UB", "BR", "RG", "WG", "WB", "UR", "BG", "WR", "UG"];
@@ -140,6 +147,7 @@ export function buildStatsOverlay(data: StatsDataLike): StatsOverlay {
   }
 
   let archetypes: ArchetypeWrRow[] | null = null;
+  let archetypeCount = 0;
   const colorRows = byKey.get("color_ratings")?.colorRows ?? null;
   if (colorRows) {
     const rows = PAIRS.flatMap((pair) => {
@@ -148,20 +156,36 @@ export function buildStatsOverlay(data: StatsDataLike): StatsOverlay {
         ? [{ pair, wr: row.wins / row.games, games: row.games }]
         : [];
     });
+    archetypeCount = rows.length;
     // 10アーキタイプ揃った場合だけ環境表として使う（欠けた表で位置を誤認させない）。
     if (rows.length === PAIRS.length) {
       archetypes = rows.sort((a, b) => b.wr - a.wr);
     }
   }
 
+  // 取得の成功状態と、分析へ適用できた充足度は分けて管理する。
+  // 取得できていても充足度が足りない項目は fallback として記録し、
+  // 理由をパケット注記に残す（静的値を使ったことが追えるように）。
+  const speed = speedProfile(byKey.get("play_draw")?.speedRows ?? null);
   const appliedKeys: string[] = [];
   const fallbackKeys: string[] = [];
+  const fallbackNotes: string[] = [];
   for (const item of data.items) {
-    const hasData =
-      (item.cards !== null && item.cards.length > 0) ||
-      (item.colorRows !== null && item.colorRows.length > 0) ||
-      (item.speedRows !== null && item.speedRows.length > 0);
-    (hasData ? appliedKeys : fallbackKeys).push(item.key);
+    let applied = false;
+    if (item.key === "card_all") applied = cardAll !== null;
+    else if (item.key.startsWith("card_")) applied = cardByPair.has(item.key.slice(5));
+    else if (item.key === "color_ratings") applied = archetypes !== null;
+    else if (item.key === "play_draw") applied = speed !== null;
+    else applied = false;
+    (applied ? appliedKeys : fallbackKeys).push(item.key);
+  }
+  if (!archetypes && colorRows && colorRows.length > 0) {
+    fallbackNotes.push(
+      `アーキタイプ別勝率は10件中${archetypeCount}件のため環境表に使わず、静的事前計算のアーキタイプ勝率で代替`,
+    );
+  }
+  if (!speed && byKey.get("play_draw")?.speedRows?.length) {
+    fallbackNotes.push("環境速度はTRKのレコードが無いため使わず、静的事前計算で代替");
   }
 
   const summary = summarizeStats({
@@ -184,10 +208,12 @@ export function buildStatsOverlay(data: StatsDataLike): StatsOverlay {
     cardByPair,
     formatMeanGih,
     archetypes,
-    speed: speedProfile(byKey.get("play_draw")?.speedRows ?? null),
+    speed,
     sourceLine: summary.sourceLine,
     appliedKeys,
     fallbackKeys,
+    fallbackNotes,
+    stamp: data.items.map((i) => `${i.key}:${i.state}:${i.fetchedAt}`).join("|"),
   };
 }
 
@@ -246,4 +272,14 @@ export function environmentLines(overlay: StatsOverlay, pair: string): string[] 
     );
   }
   return lines;
+}
+
+// 分析時点の統計の版と現在の版が食い違うか（統計更新後に古い分析を
+// 表示し続けていないかの判定）。どちらかが未取得（null）なら、
+// 片方だけ取得済みの場合も「更新された」とみなす。
+export function isStatsStale(
+  analysisStamp: string | null,
+  currentStamp: string | null,
+): boolean {
+  return analysisStamp !== currentStamp;
 }
