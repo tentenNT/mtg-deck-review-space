@@ -1080,11 +1080,11 @@ export function buildPacket(a: Analysis): string {
       `${color}: ` + items.map((x) => `${jaName(x.name)} ${fmt1(x.gih * 100)}`).join(", "),
   );
 
-  // 全体3,500文字以内を保証する（Issue #5）。
+  // 全体5,000文字以内を保証する（Issue #5。当初3,500文字だったが、組み直し案・スプラッシュ判断の材料が省略されていたため2026-12-24に引き上げ）。
   // 超過時は補助情報から段階的に削る: 環境除去→サイドボード候補→スプラッシュ候補→
   // トロフィー定番→ピック旗→除去場面の列挙→カード行のtags→カード行→デッキ使用節。
   // 削り切っても超える場合は、省略マーカー付きで末尾を切り詰める。
-  const LIMIT = 3500;
+  const LIMIT = 5000;
   const side = [...sideLines];
   const splash = [...splashLines];
   const staples = [...stapleLines];
