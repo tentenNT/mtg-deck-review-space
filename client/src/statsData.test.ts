@@ -1,0 +1,238 @@
+// Issue #30 第3単位: 統計オーバーレイの整形・差し替え・環境プロファイル。
+import { describe, expect, test } from "bun:test";
+import { analyze, analyzePicks, buildPacket } from "./analysis";
+import {
+  buildStatsOverlay,
+  environmentLines,
+  iihToPp,
+  type StatsDataLike,
+} from "./statsData";
+
+const PAIRS = ["WU", "UB", "BR", "RG", "WG", "WB", "UR", "BG", "WR", "UG"];
+const FETCHED = "2026-12-23T20:47:00.000Z"; // JST 2026-12-24 05:47
+
+function cardRow(name: string, gih: number | null, extra: Record<string, number | null> = {}) {
+  return {
+    name,
+    gih,
+    gihN: 10000,
+    neverGih: gih !== null ? gih - 0.012 : null,
+    iih: 0.012,
+    playRate: 0.5,
+    oh: 0.56,
+    gd: 0.57,
+    alsa: 3.5,
+    ata: 4.5,
+    ...extra,
+  };
+}
+
+function fixture(overrides: Partial<Record<string, object>> = {}): StatsDataLike {
+  const items = [
+    {
+      key: "card_all",
+      state: "ok",
+      fetchedAt: FETCHED,
+      error: "",
+      cards: [
+        cardRow("Munitions Enthusiast", 0.6),
+        cardRow("Common Goal", 0.62),
+        cardRow("Dathon and Picard at El-Adrel", null),
+      ],
+      colorRows: null,
+      speedRows: null,
+    },
+    ...PAIRS.map((pair) => ({
+      key: `card_${pair}`,
+      state: "ok",
+      fetchedAt: FETCHED,
+      error: "",
+      cards: [cardRow("Munitions Enthusiast", pair === "RG" ? 0.65 : 0.55, { playRate: 0.8 })],
+      colorRows: null,
+      speedRows: null,
+    })),
+    {
+      key: "color_ratings",
+      state: "ok",
+      fetchedAt: FETCHED,
+      error: "",
+      cards: null,
+      colorRows: [
+        { shortName: "", isSummary: true, wins: 267341, games: 485481 },
+        ...PAIRS.map((pair, i) => ({
+          shortName: pair,
+          isSummary: false,
+          wins: 500 + i * 10,
+          games: 1000,
+        })),
+        { shortName: "RG+", isSummary: false, wins: 60, games: 100 },
+      ],
+      speedRows: null,
+    },
+    {
+      key: "play_draw",
+      state: "ok",
+      fetchedAt: FETCHED,
+      error: "",
+      cards: null,
+      colorRows: null,
+      speedRows: [
+        {
+          expansion: "TRK",
+          avgTurns: 8.6,
+          sampleSize: 485481,
+          turns: { "5": 10, "7": 20, "9": 40, "11": 20, "13": 10 },
+        },
+        { expansion: "AAA", avgTurns: 8.4, sampleSize: 50000, turns: {} },
+        { expansion: "BBB", avgTurns: 9.0, sampleSize: 50000, turns: {} },
+        { expansion: "CCC", avgTurns: 9.4, sampleSize: 50000, turns: {} },
+        { expansion: "DDD", avgTurns: 7.0, sampleSize: 100, turns: {} },
+      ],
+    },
+  ];
+  return {
+    items: items.map((i) => ({ ...i, ...(overrides[i.key] ?? {}) })),
+  } as StatsDataLike;
+}
+
+describe("buildStatsOverlay", () => {
+  test("アーキタイプ表は2色10件を勝率降順にし、summary・スプラッシュ行を含めない", () => {
+    const overlay = buildStatsOverlay(fixture());
+    expect(overlay.archetypes).toHaveLength(10);
+    expect(overlay.archetypes?.[0]?.pair).toBe("UG");
+    expect(overlay.archetypes?.at(-1)?.pair).toBe("WU");
+    expect(overlay.fallbackKeys).toEqual([]);
+    expect(overlay.sourceLine).toBe("データ: 17Lands（2026-12-24取得）");
+  });
+
+  test("環境速度: 分布割合と全セット基準（母数1万未満を除外）", () => {
+    const overlay = buildStatsOverlay(fixture());
+    expect(overlay.speed?.avgTurns).toBe(8.6);
+    expect(overlay.speed?.earlyShare).toBeCloseTo(0.3);
+    expect(overlay.speed?.lateShare).toBeCloseTo(0.3);
+    expect(overlay.speed?.benchmarkCount).toBe(4);
+    expect(overlay.speed?.benchmarkMin).toBe(8.4);
+    expect(overlay.speed?.benchmarkMax).toBe(9.4);
+    expect(overlay.speed?.benchmarkMedian).toBeCloseTo(8.8);
+    expect(overlay.speed?.slowerShare).toBeCloseTo(0.5);
+  });
+
+  test("環境平均GIHは母数加重で、nullのカードは除く", () => {
+    const overlay = buildStatsOverlay(fixture());
+    expect(overlay.formatMeanGih).toBeCloseTo(0.61);
+  });
+
+  test("欠落項目はフォールバックとして数え、出典行を単一日付で代表させない", () => {
+    const overlay = buildStatsOverlay(
+      fixture({ play_draw: { state: "unfetched", fetchedAt: "", speedRows: null } }),
+    );
+    expect(overlay.speed).toBeNull();
+    expect(overlay.fallbackKeys).toEqual(["play_draw"]);
+    expect(overlay.sourceLine).toContain("一部未取得");
+  });
+
+  test("全項目未取得なら差し替えなしで出典行は未取得", () => {
+    const data = fixture();
+    for (const item of data.items) {
+      item.state = "unfetched";
+      item.fetchedAt = "";
+      item.cards = null;
+      item.colorRows = null;
+      item.speedRows = null;
+    }
+    const overlay = buildStatsOverlay(data);
+    expect(overlay.cardAll).toBeNull();
+    expect(overlay.archetypes).toBeNull();
+    expect(overlay.fallbackKeys).toHaveLength(13);
+    expect(overlay.sourceLine).toBe("データ: 17Lands（未取得）");
+  });
+
+  test("iihToPp: GIH-NGIHから算出し、無ければ単位を判別する", () => {
+    const base = cardRow("X", 0.6);
+    expect(iihToPp(base)).toBeCloseTo(1.2);
+    expect(iihToPp({ ...base, neverGih: null, iih: 0.012 })).toBeCloseTo(1.2);
+    expect(iihToPp({ ...base, neverGih: null, iih: -0.7 })).toBe(-0.7);
+    expect(iihToPp({ ...base, neverGih: null, iih: null })).toBeNull();
+  });
+});
+
+describe("environmentLines", () => {
+  test("自デッキの位置・自己選択バイアス注記・速度の基準を含む", () => {
+    const lines = environmentLines(buildStatsOverlay(fixture()), "RG");
+    const text = lines.join("\n");
+    expect(text).toContain("RG★");
+    expect(text).toContain("10中7位");
+    expect(text).toContain("自己選択バイアス");
+    expect(text).toContain("平均8.6ターン");
+    expect(text).toContain("7ターン以内に終わる試合30.0%");
+    expect(text).toContain("中央値8.8");
+  });
+});
+
+const DECK = `Deck
+2 Munitions Enthusiast
+1 Common Goal
+1 Dathon and Picard at El-Adrel
+9 Mountain
+8 Forest
+`;
+
+describe("analyze: 統計オーバーレイの差し替え", () => {
+  test("GIH・色別GIH・採用率・環境平均・アーキタイプ勝率が取得値になる", () => {
+    const overlay = buildStatsOverlay(fixture());
+    const a = analyze(DECK, "2勝3敗", "", [], overlay);
+    const munitions = a.rows.find((r) => r.name === "Munitions Enthusiast");
+    expect(munitions?.info.gih).toBe(0.6);
+    expect(munitions?.archGih).toBe(0.65);
+    expect(munitions?.inclusion).toBe(0.8);
+    expect(munitions?.info.iih).toBeCloseTo(1.2);
+    expect(a.formatMeanGih).toBeCloseTo(0.61);
+    expect(a.archetypeWr).toBeCloseTo(0.53);
+    expect(a.statsSourceLine).toBe("データ: 17Lands（2026-12-24取得）");
+    expect(a.envLines.length).toBeGreaterThan(0);
+  });
+
+  test("GIHがnullのカードと対応付かないカードは静的値を残す", () => {
+    const overlay = buildStatsOverlay(fixture());
+    const withStats = analyze(DECK, "", "", [], overlay);
+    const without = analyze(DECK, "", "");
+    const dathon = (a: typeof withStats) =>
+      a.rows.find((r) => r.name === "Dathon and Picard at El-Adrel")?.info.gih;
+    expect(dathon(withStats)).toBe(dathon(without));
+  });
+
+  test("オーバーレイ無しでは従来どおり静的値で、環境プロファイルは出ない", () => {
+    const a = analyze(DECK, "", "");
+    expect(a.envLines).toEqual([]);
+    expect(a.statsSourceLine).toBe("");
+    expect(buildPacket(a)).not.toContain("環境プロファイル");
+  });
+
+  test("パケットに出典行・環境プロファイルが入り、上限内に収まる", () => {
+    const overlay = buildStatsOverlay(fixture());
+    const packet = buildPacket(analyze(DECK, "2勝3敗", "", [], overlay));
+    expect(packet).toContain("データ: 17Lands（2026-12-24取得）");
+    expect(packet).toContain("## 環境プロファイル（17Lands取得値）");
+    expect(packet).toContain("RGGIH（色別・デッキ分析用）");
+    expect(packet.length).toBeLessThanOrEqual(5000);
+  });
+
+  test("一部欠落時はフォールバック注記がパケットに入る", () => {
+    const overlay = buildStatsOverlay(
+      fixture({ play_draw: { state: "error", fetchedAt: "", speedRows: null, error: "HTTP 403" } }),
+    );
+    const packet = buildPacket(analyze(DECK, "", "", [], overlay));
+    expect(packet).toContain("保持データのない項目（play_draw）は静的事前計算");
+    expect(packet).not.toContain("環境速度:");
+  });
+
+  test("ピック分析は全体GIHを使い、色別GIHを使わない", () => {
+    const overlay = buildStatsOverlay(fixture());
+    // Munitions Enthusiast: 全体0.60 / RG色別0.65。Common Goal全体0.62。
+    // 全体GIHでは流したCommon Goalが上だが、色別GIHで見ると逆転する。
+    const picklog = "P1P1 取: Munitions Enthusiast\n流: Common Goal";
+    const pk = analyzePicks(picklog, "RG", false, overlay);
+    expect(pk.packTop).toBe(0);
+    expect(pk.comparable).toBe(1);
+  });
+});

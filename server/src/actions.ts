@@ -6,7 +6,7 @@ import { defineAction, z, type ActionsModule, type Ctx } from "@hatch/space-sdk"
 import { and, desc, eq, isNull, sql } from "drizzle-orm";
 import * as schema from "./schema";
 import { SEED_PICK_FLAGS, SEED_PICK_REVIEW, SEED_PICKLOG } from "./seedPick";
-import { getStatsStatus, runFetchStats, STATS_USER_AGENT } from "./stats";
+import { getStatsData, getStatsStatus, runFetchStats, STATS_USER_AGENT } from "./stats";
 
 // 初期サンプル（2026-12-20 RG 2勝3敗）。仕様どおり履歴第1号として一度だけ入れる。
 const SEED_DECK = `Deck
@@ -1442,6 +1442,12 @@ type JudgeResult = z.infer<typeof judgeResponse>;
 
 const JUDGE_SYSTEM = `あなたはMTGリミテッド（ドラフト）のデッキレビュー担当です。与えられる判定パケットの数値と事実だけに基づいて判定してください。パケットに無いカード性能や数値を創作しないこと。カード名はパケット中の日本語名を使うこと。GIH差3pp未満は誤差の範囲として断定せず、サンプル数の小さい数値にはその旨を添えること。マナの評価はパケットのマナ源・ピップ数（基本土地でない土地のproduced_mana込み）に基づいて行うこと。
 
+パケットに環境プロファイル（アーキタイプ別勝率・環境速度）がある場合の読み方:
+- アーキタイプ別勝率は色選択自体の評価に使ってよいが、自己選択バイアス（強いカードを引いた人ほどその色に寄る）を含むため、数%程度の差を色の優劣と断定しないこと。母数（試合数）の小さいアーキタイプは特に割り引くこと
+- 環境速度はデッキのカーブと突き合わせて評価すること。速い環境では2マナ生物など序盤の展開と、7ターン以内に終わる試合で使えない重いカードの割引を重く見る。遅い環境では除去の質とアドバンテージ源を重く見る。平均ターン数だけでなく分布（7ターン以内・11ターン以上の割合）があればそれも根拠にすること
+- カード行の色別GIH（○○GIH）はデッキ分析（構築・組み直し案）の材料にのみ使い、ピックレビューの根拠にしないこと。色別GIHは全体GIHと母数が異なるため、両者を単純比較しないこと。ピックの評価は全体GIHと提示場面の集計に基づくこと
+- 環境プロファイルが無い、または保持データのない項目が静的事前計算で代替されている場合は、その旨を踏まえて断定を弱めること
+
 どちらもMarkdownで書くこと。表示側で構造化して描画するため、次の書式を守ること:
 - 見出し（##、###）で話題や評価項目を明確に区切る
 - 重要な結論・数値・判断基準は太字（**...**）で目立たせる
@@ -2240,6 +2246,61 @@ export const Actions = {
     }),
     async handler(ctx) {
       return getStatsStatus(ctx);
+    },
+  }),
+
+  getStats: defineAction({
+    description:
+      "17Lands統計キャッシュの内容（カード評価・アーキタイプ別勝率・環境速度）を、分析に必要な項目だけに絞って返す。未取得・保持データなしの項目はnullで、クライアントは静的事前計算へフォールバックする。",
+    request: z.object({}),
+    response: z.object({
+      items: z.array(
+        z.object({
+          key: z.string(),
+          state: z.string(),
+          fetchedAt: z.string(),
+          error: z.string(),
+          cards: z
+            .array(
+              z.object({
+                name: z.string(),
+                gih: z.number().nullable(),
+                gihN: z.number().nullable(),
+                neverGih: z.number().nullable(),
+                iih: z.number().nullable(),
+                playRate: z.number().nullable(),
+                oh: z.number().nullable(),
+                gd: z.number().nullable(),
+                alsa: z.number().nullable(),
+                ata: z.number().nullable(),
+              }),
+            )
+            .nullable(),
+          colorRows: z
+            .array(
+              z.object({
+                shortName: z.string(),
+                isSummary: z.boolean(),
+                wins: z.number(),
+                games: z.number(),
+              }),
+            )
+            .nullable(),
+          speedRows: z
+            .array(
+              z.object({
+                expansion: z.string(),
+                avgTurns: z.number(),
+                sampleSize: z.number(),
+                turns: z.record(z.string(), z.number()),
+              }),
+            )
+            .nullable(),
+        }),
+      ),
+    }),
+    async handler(ctx) {
+      return getStatsData(ctx);
     },
   }),
 } satisfies ActionsModule;

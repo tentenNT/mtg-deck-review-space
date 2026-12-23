@@ -3,6 +3,7 @@
 import { describe, test, expect, beforeEach } from "bun:test";
 import {
   createStatsFetchJson,
+  getStatsData,
   getStatsStatus,
   runFetchStats,
   STATS_CLAIM_TTL_MS,
@@ -366,5 +367,66 @@ describe("runFetchStats", () => {
     expect(status.fetching).toBe(false);
     expect(status.items).toHaveLength(STATS_ITEMS.length);
     expect(status.items.every((i) => i.state === "unfetched")).toBe(true);
+  });
+
+  test("getStatsDataは必要項目だけに絞り、未取得・壊れたpayloadはnullにする", async () => {
+    store.set("card_all", {
+      key: "card_all",
+      payloadJson: JSON.stringify([
+        {
+          name: "Card A", ever_drawn_win_rate: 0.6, ever_drawn_game_count: 1000,
+          drawn_improvement_win_rate: 0.012, never_drawn_win_rate: 0.588, play_rate: 0.5,
+          opening_hand_win_rate: 0.56, drawn_win_rate: 0.57,
+          avg_seen: 3.5, avg_pick: 4.5, url: "https://example.invalid/x",
+        },
+        { name: "Card B", ever_drawn_win_rate: null },
+      ]),
+      fetchedAt: T0, attemptedAt: T0, state: "ok", error: "",
+    });
+    store.set("card_RG", {
+      key: "card_RG",
+      payloadJson: JSON.stringify([
+        { name: "Card A", ever_drawn_win_rate: 0.65, play_rate: 0.8, drawn_improvement_win_rate: 0.02 },
+      ]),
+      fetchedAt: T0, attemptedAt: T0, state: "ok", error: "",
+    });
+    store.set("color_ratings", {
+      key: "color_ratings",
+      payloadJson: JSON.stringify(colorPayload()),
+      fetchedAt: T0, attemptedAt: T0, state: "ok", error: "",
+    });
+    store.set("play_draw", {
+      key: "play_draw",
+      payloadJson: JSON.stringify({
+        data: [
+          { expansion: "TRK", event_type: "PremierDraft", average_game_length: 8.63, sample_size: 485481, win_rate_on_play: 0.54, turns: { "7": 100, "11": 50 } },
+          { expansion: "TRK", event_type: "QuickDraft", average_game_length: 8.9, sample_size: 1000, turns: {} },
+        ],
+      }),
+      fetchedAt: T0, attemptedAt: T0, state: "ok", error: "",
+    });
+    store.set("card_WU", {
+      key: "card_WU", payloadJson: "{broken", fetchedAt: T0, attemptedAt: T0, state: "ok", error: "",
+    });
+
+    const data = await getStatsData(ctx);
+    const byKey = new Map(data.items.map((i) => [i.key, i]));
+    expect(data.items).toHaveLength(STATS_ITEMS.length);
+    expect(byKey.get("card_all")?.cards?.[0]).toEqual({
+      name: "Card A", gih: 0.6, gihN: 1000, neverGih: 0.588, iih: 0.012, playRate: 0.5,
+      oh: 0.56, gd: 0.57, alsa: 3.5, ata: 4.5,
+    });
+    expect(byKey.get("card_all")?.cards?.[1]?.gih).toBeNull();
+    // 色別はIIH等を落とす
+    expect(byKey.get("card_RG")?.cards?.[0]?.iih).toBeNull();
+    expect(byKey.get("card_RG")?.cards?.[0]?.gih).toBe(0.65);
+    expect(byKey.get("color_ratings")?.colorRows?.length).toBeGreaterThan(10);
+    // 環境速度はPremierDraftだけ、先手勝率は含めない
+    const speed = byKey.get("play_draw")?.speedRows;
+    expect(speed).toHaveLength(1);
+    expect(speed?.[0]?.turns).toEqual({ "7": 100, "11": 50 });
+    expect(byKey.get("card_WU")?.cards).toBeNull();
+    expect(byKey.get("card_UB")?.state).toBe("unfetched");
+    expect(byKey.get("card_UB")?.cards).toBeNull();
   });
 });

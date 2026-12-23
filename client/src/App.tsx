@@ -17,13 +17,13 @@ manaAltStr,
 BASIC_JA,
 CATALOG,
 DATASET,
-FORMAT_MEAN_GIH,
 type Analysis,
 type CardRow,
 } from "./analysis";
 import { parseMarkdownBlocks, type InlineSegment } from "./markdown";
 import { withJudgeRetry } from "./judgeRetry";
 import { cooldownLine, itemLine, summarizeStats } from "./statsStatus";
+import { buildStatsOverlay, type StatsOverlay } from "./statsData";
 import {
   BASIC_NAMES,
   buildMockDeckText,
@@ -123,8 +123,23 @@ function deckSectionLines(f: FetchedDraft | null, selected: number): string[] {
 
 const MOCK_RECORD = "モックドラフト（対戦結果なし）";
 
+// 17Lands統計キャッシュのオーバーレイ。読み込み中・失敗時はnullで、
+// 分析は静的事前計算の数値で続く（判定を止めない）。
+function useStatsOverlay(): StatsOverlay | null {
+  const query = useQuery({
+    queryKey: ["stats"],
+    queryFn: () => api.getStats({}),
+    staleTime: 5 * 60 * 1000,
+  });
+  return useMemo(
+    () => (query.data ? buildStatsOverlay(query.data) : null),
+    [query.data],
+  );
+}
+
 function MockTab({ onSaved }: { onSaved: () => void }) {
   const queryClient = useQueryClient();
+  const stats = useStatsOverlay();
   const [url, setUrl] = useState("");
   const [draftId, setDraftId] = useState("");
   const [pool, setPool] = useState<PoolCard[]>([]);
@@ -280,8 +295,8 @@ function MockTab({ onSaved }: { onSaved: () => void }) {
     [loaded, pool, side, basics],
   );
   const analysis = useMemo(
-    () => (loaded ? analyze(deckText, MOCK_RECORD, picklogText) : null),
-    [loaded, deckText, picklogText],
+    () => (loaded ? analyze(deckText, MOCK_RECORD, picklogText, [], stats) : null),
+    [loaded, deckText, picklogText, stats],
   );
   const total = loaded ? mainTotal(pool, side, basics) : 0;
   const judgeable = loaded && canJudge(pool, side, basics);
@@ -610,6 +625,7 @@ function StatsPanel() {
         );
       }
       void queryClient.invalidateQueries({ queryKey: ["statsStatus"] });
+      void queryClient.invalidateQueries({ queryKey: ["stats"] });
     },
     onError: (e) => {
       // 通信が切れてもサーバー側の取得は続いている可能性がある。再実行は
@@ -618,6 +634,7 @@ function StatsPanel() {
         `取得の応答を受け取れませんでした（${e instanceof Error ? e.message : String(e)}）。サーバー側で取得が続いている可能性があるため、再実行はせず状態を確認します。`,
       );
       void queryClient.invalidateQueries({ queryKey: ["statsStatus"] });
+      void queryClient.invalidateQueries({ queryKey: ["stats"] });
     },
   });
 
@@ -697,6 +714,7 @@ function StatsPanel() {
 
 function CreateTab({ onSaved }: { onSaved: () => void }) {
   const queryClient = useQueryClient();
+  const stats = useStatsOverlay();
   const [record, setRecord] = useState("");
   const [picklogText, setPicklogText] = useState("");
   const [draftUrl, setDraftUrl] = useState("");
@@ -784,7 +802,7 @@ function CreateTab({ onSaved }: { onSaved: () => void }) {
       const text = main?.deckText ?? "";
       setRecord(r.record);
       setPicklogText(r.picklogText);
-      const analysis = analyze(text, r.record, r.picklogText, deckSectionLines(r, r.mainDeckIndex));
+      const analysis = analyze(text, r.record, r.picklogText, deckSectionLines(r, r.mainDeckIndex), stats);
       setResult(analysis);
       setJudgeResult(null);
       setJudgeError("");
@@ -814,6 +832,7 @@ function CreateTab({ onSaved }: { onSaved: () => void }) {
       record.trim(),
       picklogText,
       deckSectionLines(fetched, index),
+      stats,
     );
     setResult(analysis);
     setJudgeResult(null);
@@ -1293,7 +1312,7 @@ function PickSection({ analysis: a }: { analysis: Analysis }) {
           )}
 
           <h3 className="mt-4 text-sm font-bold">
-            流した自色除去（環境平均GIH{fmt1(FORMAT_MEAN_GIH * 100)}%以上）
+            流した自色除去（環境平均GIH{fmt1(a.formatMeanGih * 100)}%以上）
           </h3>
           <p className="mt-1 text-sm text-[var(--dim)]">
             提示 {pk.removalOfferScenes}場面（取った{pk.removalTakenScenes}・流した{pk.passedOwnRemovalScenes}）
@@ -1350,7 +1369,7 @@ export function AnalysisView({ analysis: a }: { analysis: Analysis }) {
         </span>
       </div>
       <p className="mt-1 text-xs text-[var(--dim)]">
-        {DATASET} カタログ{CATALOG}
+        {a.statsSourceLine || `${DATASET} カタログ${CATALOG}`}
         {a.archetypeWr !== undefined && ` / ${a.pair}勝率${fmt1(a.archetypeWr * 100)}%`}
         {t && ` / トロフィー${t.n}デッキ中央値と比較`}
       </p>
@@ -1433,7 +1452,7 @@ export function AnalysisView({ analysis: a }: { analysis: Analysis }) {
           <span className="font-mono text-base font-bold">{fmt1(a.pOpen * 100)}%</span>
         )}
         <span className="ml-2 text-xs text-[var(--dim)]">
-          環境平均GIH {fmt1(FORMAT_MEAN_GIH * 100)}%
+          環境平均GIH {fmt1(a.formatMeanGih * 100)}%
         </span>
       </p>
       {a.synergy.length > 0 && (
@@ -1535,9 +1554,10 @@ function HistoryTab({ onOpen }: { onOpen: (id: number) => void }) {
 }
 
 function HistoryItem({ review, onOpen }: { review: Review; onOpen: () => void }) {
+  const stats = useStatsOverlay();
   const a = useMemo(
-    () => analyze(review.deckText, review.record, review.picklogText),
-    [review.deckText, review.record, review.picklogText],
+    () => analyze(review.deckText, review.record, review.picklogText, [], stats),
+    [review.deckText, review.record, review.picklogText, stats],
   );
   return (
     <li>
@@ -1569,6 +1589,7 @@ function HistoryItem({ review, onOpen }: { review: Review; onOpen: () => void })
 
 function DetailTab({ id, onBack }: { id: number; onBack: () => void }) {
   const queryClient = useQueryClient();
+  const stats = useStatsOverlay();
   const reviews = useReviews();
   const review = reviews.data?.reviews.find((r) => r.id === id);
   const [judgment, setJudgment] = useState<string | null>(null);
@@ -1607,17 +1628,23 @@ function DetailTab({ id, onBack }: { id: number; onBack: () => void }) {
   const analysis = useMemo(
     () =>
       review
-        ? analyze(review.deckText, review.record, review.picklogText, [
-            ...(review.deckSummary
-              ? [
-                  `主対象: デッキ${review.deckIndex}`,
-                  ...review.deckSummary.split("\n").filter(Boolean),
-                  ...review.diffSummary.split("\n").filter(Boolean),
-                ]
-              : []),
-          ])
+        ? analyze(
+            review.deckText,
+            review.record,
+            review.picklogText,
+            [
+              ...(review.deckSummary
+                ? [
+                    `主対象: デッキ${review.deckIndex}`,
+                    ...review.deckSummary.split("\n").filter(Boolean),
+                    ...review.diffSummary.split("\n").filter(Boolean),
+                  ]
+                : []),
+            ],
+            stats,
+          )
         : null,
-    [review],
+    [review, stats],
   );
 
   if (reviews.isPending) return <p className="pt-6 text-sm text-[var(--dim)]">読み込み中…</p>;
