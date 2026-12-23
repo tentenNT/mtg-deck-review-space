@@ -250,9 +250,9 @@ describe("analyze: 未照合カードがある場合の確率計算（#6）", ()
     expect(Math.round((a.pOpen as number) * 1000) / 10).toBe(44.8);
   });
 
-  test("サンプルの判定パケットは3,500文字以内で新しい集計表記を含む", () => {
+  test("サンプルの判定パケットは5,000文字以内で新しい集計表記を含む", () => {
     const packet = buildPacket(analyze(SAMPLE_DECK, "2勝3敗", SAMPLE_PICKLOG));
-    expect(packet.length).toBeLessThanOrEqual(3500);
+    expect(packet.length).toBeLessThanOrEqual(5000);
     expect(packet).toContain("パック内GIH1位 15/38");
     expect(packet).toContain("初手に2マナ生物がある確率 44.8%");
   });
@@ -601,16 +601,18 @@ describe("analyze: マナ源（#15）", () => {
 describe("buildPacket: 文字数上限の最終保証（#5）", () => {
   test("上限に余裕があるケースでは省略が発生しない", () => {
     const packet = buildPacket(analyze(SAMPLE_DECK, "2勝3敗", ""));
-    expect(packet.length).toBeLessThanOrEqual(3500);
+    expect(packet.length).toBeLessThanOrEqual(5000);
     expect(packet).not.toContain("省略");
   });
 
-  test("上限に近いサンプルでは省略が明示され、核の情報は残る", () => {
-    // サンプル（ピック込み）は上限近く、従来も環境除去・サイドボード候補が
-    // 黙って削られていた。省略を明示しつつ集計とカード行は残ることを確認する。
+  test("サンプルでは省略が発生せず、補助情報も残る", () => {
+    // 上限5,000文字では、サンプル（ピック込み、完全版約3,920文字）の
+    // 環境除去・サイドボード候補・スプラッシュ候補まで省略なく入る。
     const packet = buildPacket(analyze(SAMPLE_DECK, "2勝3敗", SAMPLE_PICKLOG));
-    expect(packet.length).toBeLessThanOrEqual(3500);
-    expect(packet).toContain("文字数上限のため省略");
+    expect(packet.length).toBeLessThanOrEqual(5000);
+    expect(packet).not.toContain("文字数上限のため省略");
+    expect(packet).toContain("## サイドボード候補");
+    expect(packet).toContain("## 環境の除去");
     expect(packet).toContain("パック内GIH1位 15/38");
     expect(packet).toContain("自色内比較可能25");
     expect(packet).toContain("Hologram Stalker");
@@ -626,7 +628,7 @@ describe("buildPacket: 文字数上限の最終保証（#5）", () => {
     ];
     a.sideCandidates = Array.from({ length: 40 }, () => a.rows[0]!);
     const packet = buildPacket(a);
-    expect(packet.length).toBeLessThanOrEqual(3500);
+    expect(packet.length).toBeLessThanOrEqual(5000);
     expect(packet).toContain("省略");
     // 優先度の高い情報（カード行・ピック集計）は残る
     expect(packet).toContain("パック内GIH1位 15/38");
@@ -640,16 +642,16 @@ describe("buildPacket: 文字数上限の最終保証（#5）", () => {
     a.staples = Array.from({ length: 30 }, () => a.staples).flat();
     a.deckSection = Array.from({ length: 60 }, (_, i) => `デッキ使用の長い説明行 ${i} ${"あ".repeat(40)}`);
     const packet = buildPacket(a);
-    expect(packet.length).toBeLessThanOrEqual(3500);
+    expect(packet.length).toBeLessThanOrEqual(5000);
     expect(packet).toContain("フラグ:");
     expect(packet).toContain("省略");
   });
 
   test("1行自体が上限を超える入力でも上限内に収まる", () => {
     const a = analyze(SAMPLE_DECK, "2勝3敗", SAMPLE_PICKLOG);
-    a.record = "勝".repeat(5000);
+    a.record = "勝".repeat(8000);
     const packet = buildPacket(a);
-    expect(packet.length).toBeLessThanOrEqual(3500);
+    expect(packet.length).toBeLessThanOrEqual(5000);
     expect(packet.endsWith("（文字数上限のため以下を省略）")).toBe(true);
   });
 });
