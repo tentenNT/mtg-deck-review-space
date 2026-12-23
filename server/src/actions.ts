@@ -1785,8 +1785,8 @@ async function runJudge(ctx: Ctx, args: JudgeArgs): Promise<JudgeResult> {
           state: "done",
           generation: claim.priorGeneration + 1,
           packetHash,
-          // 生成に使ったパケット本文を判定と一緒に保存する。統計更新で
-          // パケットが変わり再生成されても、新旧どちらの根拠も追える。
+          // 生成に使ったパケット本文を判定と一緒に保存する。保持するのは
+          // 現在の1世代のみで、再判定時に判定と一緒に置き換わる。
           packet: args.packet,
           judgment: out.judgment,
           pickReview: out.pickReview,
