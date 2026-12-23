@@ -15,7 +15,12 @@ export const STATS_USER_AGENT =
   "MTGDeckReviewSpace/1.0 (personal deck review tool; https://github.com/tentenNT/mtg-deck-review-space)";
 export const STATS_COOLDOWN_MS = 24 * 60 * 60 * 1000;
 export const STATS_REQUEST_INTERVAL_MS = 6 * 1000;
-// 取得全体の主張が古くなったとみなす時間。13リクエスト×6秒間隔＋通信時間を
+// 1リクエストのHTTPタイムアウト。取得全体の最大所要時間は
+// 13リクエスト×30秒＋12回×6秒間隔＝462秒（7分42秒）で、
+// 下のclaim TTL（15分）内に必ず収まる。通信が長引いても元の取得処理が
+// 動いている間に別実行がclaimを引き継ぐことはない。
+export const STATS_HTTP_TIMEOUT_MS = 30 * 1000;
+// 取得全体の主張が古くなったとみなす時間。最大所要時間（462秒）を
 // 大きく上回る値にし、取得側が落ちた場合だけ引き継ぐ。
 export const STATS_CLAIM_TTL_MS = 15 * 60 * 1000;
 
@@ -58,6 +63,12 @@ export const STATS_ITEMS: StatsItemDef[] = [
   },
 ];
 
+// 取得全体の最大所要時間（全リクエストがタイムアウトした場合）。
+// STATS_CLAIM_TTL_MS 未満であることが単一実行の前提。
+export const STATS_MAX_FETCH_MS =
+  STATS_ITEMS.length * STATS_HTTP_TIMEOUT_MS +
+  (STATS_ITEMS.length - 1) * STATS_REQUEST_INTERVAL_MS;
+
 export class StatsFetchError extends Error {
   status: number;
   constructor(status: number, message: string) {
@@ -72,25 +83,40 @@ export type StatsDeps = {
   fetchJson: (path: string) => Promise<unknown>;
 };
 
-export const defaultStatsDeps: StatsDeps = {
-  now: () => new Date(),
-  sleep: (ms) => new Promise((r) => setTimeout(r, ms)),
-  async fetchJson(path: string): Promise<unknown> {
+// タイムアウト付きのfetchJsonを作る。fetchImpl/timeoutMsはテスト注入用。
+export function createStatsFetchJson(
+  fetchImpl: typeof fetch = fetch,
+  timeoutMs: number = STATS_HTTP_TIMEOUT_MS,
+): (path: string) => Promise<unknown> {
+  return async (path: string): Promise<unknown> => {
     let res: Response;
     try {
-      res = await fetch(`https://www.17lands.com${path}`, {
+      res = await fetchImpl(`https://www.17lands.com${path}`, {
         headers: { Accept: "application/json", "User-Agent": STATS_USER_AGENT },
+        signal: AbortSignal.timeout(timeoutMs),
       });
     } catch (e) {
+      if (e instanceof Error && (e.name === "TimeoutError" || e.name === "AbortError")) {
+        throw new StatsFetchError(0, `HTTPタイムアウト（${timeoutMs / 1000}秒）`);
+      }
       throw new StatsFetchError(0, e instanceof Error ? e.message : String(e));
     }
     if (!res.ok) throw new StatsFetchError(res.status, `HTTP ${res.status}`);
     try {
       return (await res.json()) as unknown;
-    } catch {
+    } catch (e) {
+      if (e instanceof Error && (e.name === "TimeoutError" || e.name === "AbortError")) {
+        throw new StatsFetchError(0, `HTTPタイムアウト（${timeoutMs / 1000}秒）`);
+      }
       throw new StatsFetchError(res.status, "JSONとして読めない応答でした");
     }
-  },
+  };
+}
+
+export const defaultStatsDeps: StatsDeps = {
+  now: () => new Date(),
+  sleep: (ms) => new Promise((r) => setTimeout(r, ms)),
+  fetchJson: createStatsFetchJson(),
 };
 
 function asRecord(v: unknown): Record<string, unknown> {
@@ -207,15 +233,32 @@ export type StatsStatus = {
   lastAttemptAt: string;
 };
 
+// claim行から取得可否を判定する共通ロジック。状態表示（statusFromRows）と
+// 実際の開始判定（tryClaimStatsFetch）で同じ結果になるよう一本化する。
+// - fetchingかつTTL内: 実行中。開始不可
+// - fetchingかつTTL超（stale）: 取得側が落ちたとみなし、24時間クールダウンを
+//   無視して引き継げる。開始可
+// - それ以外: 直近の取得開始から24時間経過していれば開始可
+function claimAvailability(
+  claim: StatsRow | undefined,
+  now: Date,
+): { fetching: boolean; staleFetching: boolean; canFetch: boolean; nextAvailableMs: number } {
+  if (!claim) {
+    return { fetching: false, staleFetching: false, canFetch: true, nextAvailableMs: 0 };
+  }
+  const ageMs = now.getTime() - claim.attemptedAt.getTime();
+  const fetching = claim.state === "fetching" && ageMs <= STATS_CLAIM_TTL_MS;
+  const staleFetching = claim.state === "fetching" && ageMs > STATS_CLAIM_TTL_MS;
+  const nextAvailableMs = staleFetching
+    ? 0
+    : claim.attemptedAt.getTime() + STATS_COOLDOWN_MS;
+  const canFetch = !fetching && now.getTime() >= nextAvailableMs;
+  return { fetching, staleFetching, canFetch, nextAvailableMs };
+}
+
 function statusFromRows(rows: Map<string, StatsRow>, now: Date): StatsStatus {
   const claim = rows.get(CLAIM_KEY);
-  const fetching =
-    claim?.state === "fetching" &&
-    now.getTime() - claim.attemptedAt.getTime() <= STATS_CLAIM_TTL_MS;
-  const nextAvailableMs = claim
-    ? claim.attemptedAt.getTime() + STATS_COOLDOWN_MS
-    : 0;
-  const canFetch = !fetching && now.getTime() >= nextAvailableMs;
+  const { fetching, canFetch, nextAvailableMs } = claimAvailability(claim, now);
   return {
     items: STATS_ITEMS.map((item) => {
       const row = rows.get(item.key);
@@ -277,14 +320,11 @@ async function tryClaimStatsFetch(
       ? { claimTime: now }
       : { reason: "統計の取得が既に実行中です。", nextAvailableAt: "" };
   }
-  const staleFetching =
-    claim.state === "fetching" &&
-    now.getTime() - claim.attemptedAt.getTime() > STATS_CLAIM_TTL_MS;
-  if (claim.state === "fetching" && !staleFetching) {
+  const { fetching, canFetch, nextAvailableMs } = claimAvailability(claim, now);
+  if (fetching) {
     return { reason: "統計の取得が既に実行中です。", nextAvailableAt: "" };
   }
-  const nextAvailableMs = claim.attemptedAt.getTime() + STATS_COOLDOWN_MS;
-  if (!staleFetching && now.getTime() < nextAvailableMs) {
+  if (!canFetch) {
     return {
       reason: "クールダウン中です（取得は24時間に1回まで）。",
       nextAvailableAt: new Date(nextAvailableMs).toISOString(),

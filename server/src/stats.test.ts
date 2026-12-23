@@ -2,10 +2,13 @@
 // フェイクDBと注入したfetch/sleep/nowで検証する（実時間・実ネットワーク不使用）。
 import { describe, test, expect, beforeEach } from "bun:test";
 import {
+  createStatsFetchJson,
   getStatsStatus,
   runFetchStats,
+  STATS_CLAIM_TTL_MS,
   STATS_COOLDOWN_MS,
   STATS_ITEMS,
+  STATS_MAX_FETCH_MS,
   STATS_REQUEST_INTERVAL_MS,
   StatsFetchError,
   validateStatsPayload,
@@ -309,6 +312,52 @@ describe("runFetchStats", () => {
     expect(() => validateStatsPayload(item, withGih(undefined, true))).toThrow();
     expect(() => validateStatsPayload(item, withGih("0.55"))).toThrow();
     expect(() => validateStatsPayload(item, withGih(NaN))).toThrow();
+  });
+
+  test("HTTPタイムアウトで取得処理が終了しclaimが解放される", async () => {
+    // 最大所要時間がclaim TTL内に収まることが単一実行の前提。
+    expect(STATS_MAX_FETCH_MS).toBeLessThan(STATS_CLAIM_TTL_MS);
+    // 応答しないfetch。abort signalでだけ終わる。
+    const hangingFetch = ((_url: string, init?: RequestInit) =>
+      new Promise<Response>((_resolve, reject) => {
+        init?.signal?.addEventListener("abort", () =>
+          reject(init.signal?.reason),
+        );
+      })) as typeof fetch;
+    const result = await runFetchStats(
+      ctx,
+      deps({ fetchJson: createStatsFetchJson(hangingFetch, 10) }),
+    );
+    expect(result.started).toBe(true);
+    expect(result.ok).toBe(false);
+    expect(result.items).toHaveLength(STATS_ITEMS.length);
+    expect(result.items.every((i) => i.status === "error")).toBe(true);
+    expect(result.items[0]?.error).toContain("HTTPタイムアウト");
+    // claimはfetchingのまま残らず解放されている（クールダウンはかかる）。
+    expect(store.get("__claim__")?.state).toBe("error");
+    const status = await getStatsStatus(ctx, deps());
+    expect(status.fetching).toBe(false);
+    expect(status.canFetch).toBe(false);
+  });
+
+  test("古いfetching claimはstatusのcanFetchと開始可否が一致する", async () => {
+    store.set("__claim__", {
+      key: "__claim__", payloadJson: "", fetchedAt: null,
+      attemptedAt: T0, state: "fetching", error: "",
+    });
+    // TTLちょうど: まだ実行中扱いで、表示も開始も不可。
+    nowMs = T0.getTime() + STATS_CLAIM_TTL_MS;
+    expect((await getStatsStatus(ctx, deps())).canFetch).toBe(false);
+    expect((await runFetchStats(ctx, deps())).started).toBe(false);
+    // TTL超: クールダウン24時間を無視して引き継げる。表示も開始も可。
+    nowMs = T0.getTime() + STATS_CLAIM_TTL_MS + 1;
+    const status = await getStatsStatus(ctx, deps());
+    expect(status.fetching).toBe(false);
+    expect(status.canFetch).toBe(true);
+    expect(status.nextAvailableAt).toBe("");
+    const result = await runFetchStats(ctx, deps());
+    expect(result.started).toBe(true);
+    expect(result.ok).toBe(true);
   });
 
   test("未取得状態のステータスは unfetched で取得可能", async () => {
