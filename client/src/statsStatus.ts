@@ -85,12 +85,15 @@ export function summarizeStats(status: StatsStatusLike): StatsSummary {
   let sourceLine: string;
   if (unfetched.length === 0 && failed.length === 0 && oldestFetchedAt) {
     sourceLine = `データ: 17Lands（${formatJstDate(oldestFetchedAt)}取得）`;
+  } else if (failed.length > 0 && unfetched.length > 0) {
+    // 保持データゼロで初回取得失敗と未取得が混在する場合もここで拾う。
+    // fetchedAts.length===0 の判定より前に置かないと、未取得項目が
+    // 出典行から消えてしまう
+    sourceLine = "データ: 17Lands（一部取得失敗・未取得、取得日は項目ごとに表示）";
   } else if (fetchedAts.length === 0 && failed.length === 0) {
     sourceLine = "データ: 17Lands（未取得）";
   } else if (fetchedAts.length === 0) {
     sourceLine = "データ: 17Lands（取得失敗・保持データなし）";
-  } else if (failed.length > 0 && unfetched.length > 0) {
-    sourceLine = "データ: 17Lands（一部取得失敗・未取得、取得日は項目ごとに表示）";
   } else if (failed.length > 0) {
     sourceLine = "データ: 17Lands（一部取得失敗・取得日は項目ごとに表示）";
   } else {

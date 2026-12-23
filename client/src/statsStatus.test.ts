@@ -150,6 +150,21 @@ describe("summarizeStats", () => {
     expect(s.oldestFetchedAt).toBe("");
   });
 
+  test("保持データゼロで初回取得失敗と未取得が混在: 出典行に両方表示", () => {
+    const s = summarizeStats(
+      status({
+        items: [
+          { key: "a", label: "a", state: "error", fetchedAt: "", attemptedAt: "2026-12-23T20:46:58Z", error: "HTTP 403" },
+          { key: "b", label: "b", state: "unfetched", fetchedAt: "", attemptedAt: "", error: "" },
+        ],
+      }),
+    );
+    expect(s.headline).toBe("失敗1項目（保持データなし1項目）／未取得1項目");
+    expect(s.failedWithoutCache).toHaveLength(1);
+    expect(s.unfetched).toHaveLength(1);
+    expect(s.sourceLine).toBe("データ: 17Lands（一部取得失敗・未取得、取得日は項目ごとに表示）");
+  });
+
   test("取得中は見出しが取得中", () => {
     const s = summarizeStats(status({ items: [ok("a", "2026-12-23T20:46:58Z")], fetching: true }));
     expect(s.headline).toBe("取得中です");
