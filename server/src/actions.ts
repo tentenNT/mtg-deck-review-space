@@ -6,6 +6,7 @@ import { defineAction, z, type ActionsModule, type Ctx } from "@hatch/space-sdk"
 import { and, desc, eq, isNull, sql } from "drizzle-orm";
 import * as schema from "./schema";
 import { SEED_PICK_FLAGS, SEED_PICK_REVIEW, SEED_PICKLOG } from "./seedPick";
+import { getStatsStatus, runFetchStats, STATS_USER_AGENT } from "./stats";
 
 // 初期サンプル（2026-12-20 RG 2勝3敗）。仕様どおり履歴第1号として一度だけ入れる。
 const SEED_DECK = `Deck
@@ -488,7 +489,7 @@ async function fetch17Json(path: string): Promise<unknown> {
     res = await fetch(`https://www.17lands.com${path}`, {
       headers: {
         Accept: "application/json",
-        "User-Agent": "MTGDeckReviewSpace/1.0 (personal deck review; one fetch set per draft)",
+        "User-Agent": STATS_USER_AGENT,
       },
     });
   } catch (e) {
@@ -2188,6 +2189,57 @@ export const Actions = {
       await db.delete(schema.reviews).where(eq(schema.reviews.id, args.id));
       ctx.invalidateQueries();
       return { ok: true };
+    },
+  }),
+
+  fetchStats: defineAction({
+    description:
+      "17Lands統計（カード評価全体＋10アーキタイプ・アーキタイプ別勝率・環境速度）を明示操作で取得しキャッシュする（24時間クールダウン、6秒間隔、403・429で打ち切り）。",
+    request: z.object({}),
+    response: z.object({
+      ok: z.boolean(),
+      started: z.boolean(),
+      error: z.string(),
+      items: z.array(
+        z.object({
+          key: z.string(),
+          label: z.string(),
+          status: z.enum(["ok", "error", "skipped"]),
+          error: z.string(),
+        }),
+      ),
+      fetchedAt: z.string(),
+      nextAvailableAt: z.string(),
+    }),
+    async handler(ctx) {
+      const result = await runFetchStats(ctx);
+      ctx.invalidateQueries();
+      return result;
+    },
+  }),
+
+  getStatsStatus: defineAction({
+    description:
+      "17Lands統計キャッシュの各項目の取得日時・状態と、クールダウン残りを返す。",
+    request: z.object({}),
+    response: z.object({
+      items: z.array(
+        z.object({
+          key: z.string(),
+          label: z.string(),
+          state: z.string(),
+          fetchedAt: z.string(),
+          attemptedAt: z.string(),
+          error: z.string(),
+        }),
+      ),
+      fetching: z.boolean(),
+      canFetch: z.boolean(),
+      nextAvailableAt: z.string(),
+      lastAttemptAt: z.string(),
+    }),
+    async handler(ctx) {
+      return getStatsStatus(ctx);
     },
   }),
 } satisfies ActionsModule;
