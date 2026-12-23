@@ -1352,7 +1352,7 @@ function CardList({ rows, pair, showInclusion }: { rows: CardRow[]; pair: string
                 ? `${fmt1(row.archGih * 100)}%${row.archGihSource === "static" ? "（静的）" : ""}`
                 : "—"}
             </span>
-            {showInclusion && <span>採用率 {fmt0(row.inclusion * 100)}%</span>}
+            {showInclusion && <span>トロフィー採用率 {fmt0(row.inclusion * 100)}%</span>}
             <span>
               IIH {row.info.iih >= 0 ? "+" : ""}
               {fmt1(row.info.iih)}
@@ -1614,14 +1614,14 @@ export function AnalysisView({ analysis: a }: { analysis: Analysis }) {
       <SectionTitle>カード（GIH昇順）</SectionTitle>
       <CardList rows={a.rows} pair={a.pair} showInclusion />
 
-      <SectionTitle>トロフィー定番・未保有（採用率40%以上）</SectionTitle>
+      <SectionTitle>トロフィー定番・未保有（トロフィー採用率40%以上）</SectionTitle>
       {a.staples.length ? (
         <ul className="divide-y divide-[var(--border)]">
           {a.staples.map((s) => (
             <li key={s.name} className="flex flex-wrap items-baseline gap-x-2 py-2 text-sm">
               <span className="font-medium">{dispName(s.name)}</span>
               <span className="font-mono text-xs text-[var(--dim)]">{s.info.cost}</span>
-              <span className="font-mono text-xs">採用率{fmt0(s.rate * 100)}%</span>
+              <span className="font-mono text-xs">トロフィー採用率{fmt0(s.rate * 100)}%</span>
               {s.info.roles.length > 0 && (
                 <span className="font-mono text-xs text-[var(--dim)]">{s.info.roles.join("+")}</span>
               )}

@@ -26,7 +26,7 @@
 2. `client/src/analysis.ts` — 指標計算、フラグ判定、ピック旗立て、判定パケット生成
 3. `client/src/App.tsx` — 画面。URL入力、分析表示、デッキ切り替え、履歴、使い方
 4. `server/src/schema.ts` と `drizzle/` — データベースのスキーマとマイグレーション
-5. `client/src/assets/precompute.json` — 事前計算データ（カードの役割タグ、色ペア別GIH、トロフィーデッキ中央値、採用率など）
+5. `client/src/assets/precompute.json` — 事前計算データ（カードの役割タグ、色ペア別GIH、トロフィーデッキ中央値、トロフィー採用率など）
 
 ## データについて
 

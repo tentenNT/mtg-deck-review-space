@@ -20,7 +20,6 @@ function cardRow(name: string, gih: number | null, extra: Record<string, number 
     gihN: 10000,
     neverGih: gih !== null ? gih - 0.012 : null,
     iih: 0.012,
-    playRate: 0.5,
     oh: 0.56,
     gd: 0.57,
     alsa: 3.5,
@@ -49,7 +48,7 @@ function fixture(overrides: Partial<Record<string, object>> = {}): StatsDataLike
       state: "ok",
       fetchedAt: FETCHED,
       error: "",
-      cards: [cardRow("Munitions Enthusiast", pair === "RG" ? 0.65 : 0.55, { playRate: 0.8 })],
+      cards: [cardRow("Munitions Enthusiast", pair === "RG" ? 0.65 : 0.55)],
       colorRows: null,
       speedRows: null,
     })),
@@ -180,18 +179,43 @@ const DECK = `Deck
 `;
 
 describe("analyze: 統計オーバーレイの差し替え", () => {
-  test("GIH・色別GIH・採用率・環境平均・アーキタイプ勝率が取得値になる", () => {
+  test("GIH・色別GIH・環境平均・アーキタイプ勝率が取得値になり、採用率は静的トロフィー採用率のまま", () => {
     const overlay = buildStatsOverlay(fixture());
     const a = analyze(DECK, "2勝3敗", "", [], overlay);
     const munitions = a.rows.find((r) => r.name === "Munitions Enthusiast");
     expect(munitions?.info.gih).toBe(0.6);
     expect(munitions?.archGih).toBe(0.65);
-    expect(munitions?.inclusion).toBe(0.8);
+    // 採用率は取得値で差し替えず、静的事前計算のトロフィー採用率（RG）のまま。
+    expect(munitions?.inclusion).toBe(0.297);
     expect(munitions?.info.iih).toBeCloseTo(1.2);
     expect(a.formatMeanGih).toBeCloseTo(0.61);
     expect(a.archetypeWr).toBeCloseTo(0.53);
     expect(a.statsSourceLine).toBe("データ: 17Lands（2026-12-24取得）");
     expect(a.envLines.length).toBeGreaterThan(0);
+  });
+
+  test("play_rate=1.0の取得値があっても定番・カード行の採用率は静的トロフィー採用率のまま（Issue #35）", () => {
+    // 旧形式の応答に play_rate（%GP）が残っていても、採用率へ差し替えない。
+    const data = fixture();
+    for (const item of data.items) {
+      for (const card of item.cards ?? []) {
+        (card as Record<string, unknown>).playRate = 1.0;
+      }
+    }
+    const overlay = buildStatsOverlay(data);
+    const withStats = analyze(DECK, "2勝3敗", "", [], overlay);
+    const without = analyze(DECK, "2勝3敗", "");
+    const inclOf = (a: typeof withStats) =>
+      Object.fromEntries(a.rows.map((r) => [r.name, r.inclusion]));
+    expect(inclOf(withStats)).toEqual(inclOf(without));
+    expect(withStats.staples.map((s) => [s.name, s.rate])).toEqual(
+      without.staples.map((s) => [s.name, s.rate]),
+    );
+    expect(withStats.staples.length).toBeGreaterThan(0);
+    for (const s of withStats.staples) expect(s.rate).toBeLessThan(1);
+    const packet = buildPacket(withStats);
+    expect(packet).toContain("トロフィー採用率");
+    expect(packet).not.toContain("採用率100%");
   });
 
   test("GIHがnullのカードと対応付かないカードは静的値を残す", () => {

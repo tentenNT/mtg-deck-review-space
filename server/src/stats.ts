@@ -471,9 +471,11 @@ export async function runFetchStats(
 // ---- クライアントへ返す統計データ（第3単位） ----
 // stats_cacheの生payloadは大きい（カード評価11項目×約340枚＋環境速度の
 // 全セット分）ため、分析に必要な項目だけに絞って返す。
-// - カード評価（全体）: 名前・GIH・母数・IIH・採用率・OH・GD・ALSA・ATA
-// - カード評価（色別）: 名前・GIH・母数・採用率（デッキ分析の色別GIHと
-//   採用率に使う分だけ。IIH等の色別値は使わないため落とす）
+// - カード評価（全体）: 名前・GIH・母数・IIH・OH・GD・ALSA・ATA
+// - カード評価（色別）: 名前・GIH・母数（デッキ分析の色別GIHに使う分だけ。
+//   IIH等の色別値は使わないため落とす）
+// play_rate（%GP）はトロフィー採用率と定義が異なるため返さない（Issue #35）。
+// 生payloadはstats_cacheに残るので、将来別指標として使う余地はある。
 // - アーキタイプ別勝率: short_name・summary判定・wins・games
 // - 環境速度: PremierDraftのレコードだけ（セット間比較の基準もPremierDraft）
 // 保持データのない項目は data=null で返し、クライアントは静的事前計算へ
@@ -487,7 +489,6 @@ export type StatsCardRow = {
   // 引かなかった場合の勝率（NGIH）。IIH=GIH-NGIHの算出に使う。
   neverGih: number | null;
   iih: number | null;
-  playRate: number | null;
   oh: number | null;
   gd: number | null;
   alsa: number | null;
@@ -533,7 +534,6 @@ function trimCardRows(payloadJson: string, detailed: boolean): StatsCardRow[] | 
         gihN: numOrNull(r.ever_drawn_game_count),
         neverGih: detailed ? numOrNull(r.never_drawn_win_rate) : null,
         iih: detailed ? numOrNull(r.drawn_improvement_win_rate) : null,
-        playRate: numOrNull(r.play_rate),
         oh: detailed ? numOrNull(r.opening_hand_win_rate) : null,
         gd: detailed ? numOrNull(r.drawn_win_rate) : null,
         alsa: detailed ? numOrNull(r.avg_seen) : null,

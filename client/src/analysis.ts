@@ -37,7 +37,6 @@ export interface CardInfo {
   gd?: number | null;
   alsa?: number | null;
   ata?: number | null;
-  play_rate?: number | null;
   arch_gih: Record<string, number>;
   // 色別GIHの出典（色ペア単位）。全体GIHの gih_source とは独立に管理する。
   // 統計オーバーレイがある場合のみ入り、取得値で差し替えたペアは "stats"、
@@ -583,7 +582,6 @@ export function analyze(
             gd: row.gd,
             alsa: row.alsa,
             ata: row.ata,
-            play_rate: row.playRate,
           }
         : {
             ...base,
@@ -733,15 +731,11 @@ export function analyze(
   const manaPips: Record<string, number> = {};
   const manaAltPips: Record<string, number> = {};
   const syn: Record<string, number> = {};
-    // 採用率は色別キャッシュのplay_rateを優先し、無ければ静的値を使う。
+  // 採用率は静的事前計算のトロフィー採用率（トロフィーデッキ中で
+  // 採用されていた割合）を使う。17Lands取得値の play_rate（%GP）は
+  // 定義が異なり、色で絞ると100%に張り付きやすいため差し替えない
+  // （Issue #35。トロフィー中央値と同じく公開データセット由来で残す）。
   const incl: Record<string, number> = { ...(PRE.inclusion[pair] ?? {}) };
-  const pairCards = stats?.cardByPair.get(pair);
-  if (pairCards) {
-    for (const name of Object.keys(PRE.cards)) {
-      const row = pairCards.get(normalize(name));
-      if (row && row.playRate !== null) incl[name] = row.playRate;
-    }
-  }
   const rows: CardRow[] = [];
 
   for (const [name, n] of spells) {
@@ -1208,7 +1202,7 @@ export function buildPacket(a: Analysis): string {
   );
   L.push("フラグ: " + (a.flags.length ? a.flags.join(" / ") : "なし"));
   L.push(
-    `## カード（GIH昇順） 日本語名(英語名)|cost|GIH(n=母数)|${a.pair}GIH（色別・デッキ分析用）|採用率|IIH|tags`,
+    `## カード（GIH昇順） 日本語名(英語名)|cost|GIH(n=母数)|${a.pair}GIH（色別・デッキ分析用）|トロフィー採用率|IIH|tags`,
   );
   // GIHは母数と出典を併記する。取得値の母数（PremierDraft全期間）と
   // 静的値の母数（公開データセット、カタログ時点）は母集団が異なるため、
@@ -1228,7 +1222,7 @@ export function buildPacket(a: Analysis): string {
   const rowLines = a.rows.map((row) => rowLine(row, true));
   const rowLinesNoTags = a.rows.map((row) => rowLine(row, false));
   const stapleLines = a.staples.map(
-    (s) => `${dispName(s.name)}|${s.info.cost}|採用率${fmt0(s.rate * 100)}%|${s.info.roles.join("+")}`,
+    (s) => `${dispName(s.name)}|${s.info.cost}|トロフィー採用率${fmt0(s.rate * 100)}%|${s.info.roles.join("+")}`,
   );
   const sideLines = a.sideCandidates.map(
     (row) =>
@@ -1310,7 +1304,7 @@ export function buildPacket(a: Analysis): string {
       ...L,
       ...rows,
       ...(stapleLines.length && (staples.length || !trimmed.staples)
-        ? ["## トロフィー定番・未保有（採用率40%以上）", ...staples]
+        ? ["## トロフィー定番・未保有（トロフィー採用率40%以上）", ...staples]
         : []),
       ...(side.length || !trimmed.side ? ["## サイドボード候補（同色、GIH降順 上位6）", ...side] : []),
       "## スプラッシュ候補（他色の除去のみ）",

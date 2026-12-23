@@ -413,10 +413,13 @@ describe("runFetchStats", () => {
     const byKey = new Map(data.items.map((i) => [i.key, i]));
     expect(data.items).toHaveLength(STATS_ITEMS.length);
     expect(byKey.get("card_all")?.cards?.[0]).toEqual({
-      name: "Card A", gih: 0.6, gihN: 1000, neverGih: 0.588, iih: 0.012, playRate: 0.5,
+      name: "Card A", gih: 0.6, gihN: 1000, neverGih: 0.588, iih: 0.012,
       oh: 0.56, gd: 0.57, alsa: 3.5, ata: 4.5,
     });
     expect(byKey.get("card_all")?.cards?.[1]?.gih).toBeNull();
+    // play_rate（%GP）はトロフィー採用率と定義が異なるため返さない（Issue #35）
+    expect(byKey.get("card_all")?.cards?.[0]).not.toHaveProperty("playRate");
+    expect(byKey.get("card_RG")?.cards?.[0]).not.toHaveProperty("playRate");
     // 色別はIIH等を落とす
     expect(byKey.get("card_RG")?.cards?.[0]?.iih).toBeNull();
     expect(byKey.get("card_RG")?.cards?.[0]?.gih).toBe(0.65);
