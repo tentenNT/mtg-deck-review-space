@@ -3,6 +3,7 @@
 // カードの roles / synergy は Scryfall Tagger（oracle-tags）を主、
 // オラクルテキストのヒューリスティックを補として再計算した併用版。
 import precompute from "./assets/precompute.json";
+import { environmentLines, iihToPp, type StatsOverlay } from "./statsData";
 
 export interface CardInfo {
   name_ja: string | null;
@@ -23,9 +24,25 @@ export interface CardInfo {
   // Scryfall Tagger の oracle タグ原文（roles / synergy の算出元）。
   tagger: string[];
   gih: number;
-  gih_n: number;
+  // GIHの母数（引いた試合数）。取得できない場合は null（不明）。
+  // 動的（17Lands取得値、PremierDraft全期間）と静的（公開データセット
+  // PremierDraftCombined、カタログ時点）では母集団が異なるため、
+  // gih_source と併せて読み、混同しないこと。
+  gih_n: number | null;
+  // GIHの出典。未設定は静的事前計算の値。
+  gih_source?: "stats" | "static";
   iih: number;
+  // 17Lands取得値で差し替えた場合のみ入る（静的事前計算には無い）。
+  oh?: number | null;
+  gd?: number | null;
+  alsa?: number | null;
+  ata?: number | null;
+  play_rate?: number | null;
   arch_gih: Record<string, number>;
+  // 色別GIHの出典（色ペア単位）。全体GIHの gih_source とは独立に管理する。
+  // 統計オーバーレイがある場合のみ入り、取得値で差し替えたペアは "stats"、
+  // 色別統計に無く静的値が残ったペアは "static"。未設定は静的事前計算の値。
+  arch_gih_source?: Record<string, "stats" | "static">;
   power_int: number | null;
   toughness_int: number | null;
   evasion: boolean;
@@ -128,6 +145,8 @@ export interface CardRow {
   count: number;
   info: CardInfo;
   archGih: number | null;
+  // 表示ペアの色別GIHの出典。統計オーバーレイ無し・値なしは null。
+  archGihSource: "stats" | "static" | null;
   inclusion: number;
 }
 
@@ -178,6 +197,13 @@ export interface Analysis {
   premiumRemoval: { color: string; items: { name: string; gih: number }[] }[];
   template: Template | undefined;
   archetypeWr: number | undefined;
+  // 環境平均GIH（17Lands取得値があれば母数加重、無ければ静的値）。
+  formatMeanGih: number;
+  // パケットの環境プロファイル節（キャッシュが無ければ空）。
+  envLines: string[];
+  // 出典行と、静的値へフォールバックした項目の注記。統計未取得なら空文字。
+  statsSourceLine: string;
+  statsFallbackNote: string;
   picklogFlags: string[];
   pick: PickAnalysis | null;
   // デッキ使用節の行（主対象・使用サマリー・差分）。単一デッキでは空。
@@ -469,12 +495,107 @@ export function castableOf(
   return chosenHalf(cost, manaSources, {}).castable;
 }
 
+// 静的値へ代替した範囲の注記。項目単位（保持データなし・充足不足）と
+// カード単位（対応付かない・GIH欠落で静的値を使ったカード）を分けて書く。
+function fallbackNoteOf(stats: StatsOverlay, rows: CardRow[], pair: string): string {
+  const parts: string[] = [];
+  if (stats.fallbackKeys.length > 0) {
+    parts.push(
+      `分析へ適用できなかった項目（${stats.fallbackKeys.join(", ")}）は静的事前計算（${PRE.dataset} カタログ${PRE.catalog}）の数値で代替`,
+    );
+  }
+  parts.push(...stats.fallbackNotes);
+  const staticCards = rows.filter((r) => r.info.gih_source === "static").length;
+  if (stats.cardAll && staticCards > 0) {
+    parts.push(
+      `カード評価の一部（デッキ内${staticCards}種）は静的事前計算の数値（カード行に「静的」と表示）`,
+    );
+  }
+  // 色別GIHは全体GIHと出典が独立する。色別統計があってもカード単位で
+  // 欠けていれば静的値が残るため、その範囲を別に明示する。
+  const staticArchCards = rows.filter((r) => r.archGihSource === "static").length;
+  if (stats.cardByPair.has(pair) && staticArchCards > 0) {
+    parts.push(
+      `${pair}GIHの一部（デッキ内${staticArchCards}種）は色別統計に無いため静的事前計算の数値（カード行に「静的」と表示）`,
+    );
+  }
+  return parts.join("。");
+}
+
 export function analyze(
   deckText: string,
   record: string,
   picklogText: string,
   deckSection: string[] = [],
+  stats: StatsOverlay | null = null,
 ): Analysis {
+  // カードの数値は、17Landsキャッシュがある分だけ取得値で上書きする。
+  // 対応付かないカード・nullの項目は静的事前計算の値を残す。
+  // 役割・日本語名・コスト等の素性は静的値のまま（Issue #30）。
+  const infoCache = new Map<string, CardInfo>();
+  const infoOf = (name: string): CardInfo | undefined => {
+    const base = PRE.cards[name];
+    if (!base) return undefined;
+    if (!stats?.cardAll && (!stats || stats.cardByPair.size === 0)) {
+      // 統計オーバーレイがあるのにカード評価が無い場合は、静的値である
+      // ことをカード行でも識別できるよう出典を付ける。
+      return stats
+        ? {
+            ...base,
+            gih_n: base.gih_n !== null && base.gih_n > 0 ? base.gih_n : null,
+            gih_source: "static" as const,
+            arch_gih_source: Object.fromEntries(
+              Object.keys(base.arch_gih).map((pair) => [pair, "static" as const]),
+            ),
+          }
+        : base;
+    }
+    const cached = infoCache.get(name);
+    if (cached) return cached;
+    const row = stats.cardAll?.get(normalize(name));
+    const archGih: Record<string, number> = { ...base.arch_gih };
+    // 色別GIHの出典は色ペア・カード単位で独立管理する。色別統計に無い
+    // カードは静的値が残るため、全体GIHが取得値でも色別は静的と分かる
+    // ようにする（取得値のように見せない）。
+    const archGihSource: Record<string, "stats" | "static"> = Object.fromEntries(
+      Object.keys(base.arch_gih).map((pair) => [pair, "static" as const]),
+    );
+    for (const [pair, map] of stats.cardByPair) {
+      const archRow = map.get(normalize(name));
+      if (archRow && archRow.gih !== null) {
+        archGih[pair] = archRow.gih;
+        archGihSource[pair] = "stats";
+      }
+    }
+    // GIHと母数は同じ出典の組で使う。取得値のGIHに静的母数を付けたり、
+    // 静的GIHに取得母数を付けたりしない（母集団が異なるため）。
+    const merged: CardInfo =
+      row && row.gih !== null
+        ? {
+            ...base,
+            gih: row.gih,
+            gih_n: row.gihN,
+            gih_source: "stats",
+            iih: iihToPp(row) ?? base.iih,
+            arch_gih: archGih,
+            arch_gih_source: archGihSource,
+            oh: row.oh,
+            gd: row.gd,
+            alsa: row.alsa,
+            ata: row.ata,
+            play_rate: row.playRate,
+          }
+        : {
+            ...base,
+            gih_n: base.gih_n !== null && base.gih_n > 0 ? base.gih_n : null,
+            gih_source: "static",
+            arch_gih: archGih,
+            arch_gih_source: archGihSource,
+          };
+    infoCache.set(name, merged);
+    return merged;
+  };
+  const formatMeanGih = stats?.formatMeanGih ?? PRE.format_mean_gih;
   const { main, side: sideList } = parseDecklist(deckText);
   const spells: [string, number][] = [];
   let lands = 0;
@@ -498,7 +619,7 @@ export function analyze(
       missingCount += n;
       continue;
     }
-    const info = PRE.cards[r];
+    const info = infoOf(r);
     if (info?.land) {
       lands += n;
       landNames[r] = (landNames[r] ?? 0) + n;
@@ -530,12 +651,12 @@ export function analyze(
   const castCounts: Record<string, number> = {};
   const requiredTotals: Record<string, number> = {};
   for (const [name, n] of spells) {
-    for (const c of demandColorsOf(PRE.cards[name]?.cost, manaSources)) {
+    for (const c of demandColorsOf(infoOf(name)?.cost, manaSources)) {
       requiredTotals[c] = (requiredTotals[c] ?? 0) + n;
     }
   }
   for (const [name, n] of spells) {
-    const info = PRE.cards[name];
+    const info = infoOf(name);
     const demand = castDemandOf(
       info?.cost,
       info?.colors,
@@ -569,7 +690,7 @@ export function analyze(
     ...Object.entries(landNames),
   ];
   for (const [name] of deckCards) {
-    const info = PRE.cards[name];
+    const info = infoOf(name);
     if (!info) continue;
     for (const c of info.identity ?? "") {
       if (!"WUBRG".includes(c)) continue;
@@ -595,6 +716,7 @@ export function analyze(
     upperColors.join("") + lowerColors.map((c) => c.toLowerCase()).join("");
   const tmpl = PRE.templates[pair];
   const wr = PRE.archetype_wr[pair];
+  const archRow = stats?.archetypes?.find((r) => r.pair === pair);
 
   let creatures = 0;
   let removal = 0;
@@ -611,11 +733,19 @@ export function analyze(
   const manaPips: Record<string, number> = {};
   const manaAltPips: Record<string, number> = {};
   const syn: Record<string, number> = {};
-  const incl = PRE.inclusion[pair] ?? {};
+    // 採用率は色別キャッシュのplay_rateを優先し、無ければ静的値を使う。
+  const incl: Record<string, number> = { ...(PRE.inclusion[pair] ?? {}) };
+  const pairCards = stats?.cardByPair.get(pair);
+  if (pairCards) {
+    for (const name of Object.keys(PRE.cards)) {
+      const row = pairCards.get(normalize(name));
+      if (row && row.playRate !== null) incl[name] = row.playRate;
+    }
+  }
   const rows: CardRow[] = [];
 
   for (const [name, n] of spells) {
-    const info = PRE.cards[name];
+    const info = infoOf(name);
     if (!info) continue;
     curveMap[info.cmc] = (curveMap[info.cmc] ?? 0) + n;
     if (info.creature) {
@@ -647,6 +777,8 @@ export function analyze(
       count: n,
       info,
       archGih: info.arch_gih[pair] ?? null,
+      archGihSource:
+        info.arch_gih[pair] !== undefined ? (info.arch_gih_source?.[pair] ?? null) : null,
       inclusion: incl[name] ?? 0,
     });
   }
@@ -682,19 +814,27 @@ export function analyze(
 
   const have = new Set(spells.map(([nm]) => nm));
   const staples = Object.entries(incl)
-    .filter(([nm, r]) => r >= 0.4 && !have.has(nm) && PRE.cards[nm])
+    .filter(([nm, r]) => r >= 0.4 && !have.has(nm) && infoOf(nm))
     .sort((a, b) => b[1] - a[1])
     .slice(0, 5)
-    .map(([nm, r]) => ({ name: nm, rate: r, info: PRE.cards[nm] as CardInfo }));
+    .map(([nm, r]) => ({ name: nm, rate: r, info: infoOf(nm) as CardInfo }));
 
   const pairSet = new Set(pair.split(""));
   const toRow = ([nm, n]: [string, number]): CardRow => {
-    const info = PRE.cards[nm] as CardInfo;
-    return { name: nm, count: n, info, archGih: info.arch_gih[pair] ?? null, inclusion: incl[nm] ?? 0 };
+    const info = infoOf(nm) as CardInfo;
+    return {
+      name: nm,
+      count: n,
+      info,
+      archGih: info.arch_gih[pair] ?? null,
+      archGihSource:
+        info.arch_gih[pair] !== undefined ? (info.arch_gih_source?.[pair] ?? null) : null,
+      inclusion: incl[nm] ?? 0,
+    };
   };
   const sideCandidates = side
     .filter(([nm]) => {
-      const info = PRE.cards[nm];
+      const info = infoOf(nm);
       return info && [...info.colors].every((c) => pairSet.has(c)) && !info.land;
     })
     .map(toRow)
@@ -702,7 +842,7 @@ export function analyze(
     .slice(0, 6);
   const splashCandidates = side
     .filter(([nm]) => {
-      const info = PRE.cards[nm];
+      const info = infoOf(nm);
       return (
         info &&
         info.colors.length > 0 &&
@@ -714,8 +854,22 @@ export function analyze(
 
   const sp = PRE.signposts[pair] ?? [];
   const pick = picklogText.trim()
-    ? analyzePicks(picklogText, pair, flags.some((f) => f.startsWith("除去不足")))
+    ? analyzePicks(picklogText, pair, flags.some((f) => f.startsWith("除去不足")), stats)
     : null;
+  // 環境の除去（自色の上位）は、取得値がある場合はGIH順で再計算する。
+  const premiumRemoval = pair.split("").map((c) => {
+    if (!stats?.cardAll) return { color: c, items: PRE.premium_removal[c] ?? [] };
+    const items = Object.keys(PRE.cards)
+      .map((name) => ({ name, info: infoOf(name) as CardInfo }))
+      .filter(
+        ({ info }) =>
+          info.colors.includes(c) && info.roles.some((r) => REMOVAL_ROLES.has(r)),
+      )
+      .sort((a, b) => b.info.gih - a.info.gih)
+      .slice(0, 4)
+      .map(({ name, info }) => ({ name, gih: info.gih }));
+    return { color: c, items };
+  });
 
   return {
     pair,
@@ -753,9 +907,13 @@ export function analyze(
     staples,
     sideCandidates,
     splashCandidates,
-    premiumRemoval: pair.split("").map((c) => ({ color: c, items: PRE.premium_removal[c] ?? [] })),
+    premiumRemoval,
     template: tmpl,
-    archetypeWr: wr?.wr,
+    archetypeWr: archRow?.wr ?? wr?.wr,
+    formatMeanGih,
+    envLines: stats ? environmentLines(stats, pair) : [],
+    statsSourceLine: stats ? stats.sourceLine : "",
+    statsFallbackNote: stats ? fallbackNoteOf(stats, rows, pair) : "",
     picklogFlags: pick ? pick.flags.map((f) => f.line) : [],
     pick,
     deckSection,
@@ -822,8 +980,19 @@ function splitPassed(raw: string): string[] {
 // ピック考慮の集計・旗立て・規則ベースのアドバイス文。
 // 旗立て規則は picklog.py と一致させる: 流した除去が取ったカード+3pp以上、
 // 流した最上位が+5pp以上、最大8件。基本土地は比較から除外する。
-export function analyzePicks(text: string, pair: string, deckRemovalShort: boolean): PickAnalysis {
-  const gih = (name: string) => PRE.cards[name]?.gih ?? 0;
+export function analyzePicks(
+  text: string,
+  pair: string,
+  deckRemovalShort: boolean,
+  stats: StatsOverlay | null = null,
+): PickAnalysis {
+  // ピックレビューは全体GIHだけで判定する。色別GIHは母数が異なり単純比較
+  // できないため、ドラフト分析には使わない（Issue #16・#30）。
+  const gih = (name: string) => {
+    const row = stats?.cardAll?.get(normalize(name));
+    return row?.gih ?? PRE.cards[name]?.gih ?? 0;
+  };
+  const formatMeanGih = stats?.formatMeanGih ?? FORMAT_MEAN_GIH;
   const pairSet = new Set(pair.split(""));
   const inColor = (name: string) =>
     [...(PRE.cards[name]?.colors ?? "")].every((c) => pairSet.has(c));
@@ -881,7 +1050,7 @@ export function analyzePicks(text: string, pair: string, deckRemovalShort: boole
         info !== undefined &&
         inColor(name) &&
         info.roles.some((r) => REMOVAL_ROLES.has(r)) &&
-        gih(name) >= FORMAT_MEAN_GIH
+        gih(name) >= formatMeanGih
       );
     };
     const takenIsOwnRemoval = isOwnRemoval(taken);
@@ -937,7 +1106,7 @@ export function analyzePicks(text: string, pair: string, deckRemovalShort: boole
     advice.push(
       `パック内GIH1位を${packTop}/${comparable}回、自色（${pair || "色不明"}）内1位を${inColorTop}/${inColorComparable}回取っています（全${total}ピック中、比較可能${comparable}・自色内比較可能${inColorComparable}）。`,
     );
-    const removalHead = `自色除去（環境平均GIH${fmt1(FORMAT_MEAN_GIH * 100)}%以上）は${removalOfferScenes}場面で提示され、取ったのは${removalTakenScenes}場面、流したのは${scenes}場面です。`;
+    const removalHead = `自色除去（環境平均GIH${fmt1(formatMeanGih * 100)}%以上）は${removalOfferScenes}場面で提示され、取ったのは${removalTakenScenes}場面、流したのは${scenes}場面です。`;
     if (deckRemovalShort && scenes >= 4) {
       advice.push(`${removalHead}提示はあったのに取る機会を複数逃しています。次回は自色除去の優先度を上げてください。`);
     } else if (deckRemovalShort && removalOfferScenes - removalTakenScenes <= 2) {
@@ -993,8 +1162,12 @@ export function buildPacket(a: Analysis): string {
   const L: string[] = [];
   L.push(`# 判定パケット ${a.displayPair} ${a.record}`.trim());
   L.push(
-    `データ: ${PRE.dataset} カタログ${PRE.catalog} / ${a.pair}勝率${fmt1((a.archetypeWr ?? 0) * 100)}% / トロフィー${tmpl?.n ?? "?"}デッキ比較`,
+    a.statsSourceLine
+      ? `${a.statsSourceLine} / ${a.pair}勝率${fmt1((a.archetypeWr ?? 0) * 100)}% / トロフィー${tmpl?.n ?? "?"}デッキ比較（トロフィー中央値・役割・日本語名は静的事前計算 ${PRE.dataset} カタログ${PRE.catalog}）`
+      : `データ: ${PRE.dataset} カタログ${PRE.catalog} / ${a.pair}勝率${fmt1((a.archetypeWr ?? 0) * 100)}% / トロフィー${tmpl?.n ?? "?"}デッキ比較`,
   );
+  if (a.statsFallbackNote) L.push(a.statsFallbackNote);
+  L.push(...a.envLines);
   const landStr = Object.entries(a.landNames)
     .map(([k, v]) => `'${k}': ${v}`)
     .join(", ");
@@ -1027,18 +1200,29 @@ export function buildPacket(a: Analysis): string {
       : `初手に2マナ生物がある確率 ${fmt1(a.pOpen * 100)}%`,
   );
   L.push(
-    `平均GIH ${fmt1(a.avgGih * 100)}%（環境${fmt1(PRE.format_mean_gih * 100)}% / トロフィー中央値 ${fmt1((tmpl?.avg_gih ?? 0) * 100)}%）`,
+    `平均GIH ${fmt1(a.avgGih * 100)}%（環境${fmt1(a.formatMeanGih * 100)}% / トロフィー中央値 ${fmt1((tmpl?.avg_gih ?? 0) * 100)}%）`,
   );
   L.push("シナジー: " + a.synergy.map(([k, v]) => `${k} ${v}`).join("、"));
   L.push(
     `サインポスト: [${a.signposts.map((s) => `'${s}'`).join(", ")}]（保有: [${a.haveSignposts.map((s) => `'${s}'`).join(", ")}]）`,
   );
   L.push("フラグ: " + (a.flags.length ? a.flags.join(" / ") : "なし"));
-  L.push(`## カード（GIH昇順） 日本語名(英語名)|cost|GIH|${a.pair}GIH|採用率|IIH|tags`);
+  L.push(
+    `## カード（GIH昇順） 日本語名(英語名)|cost|GIH(n=母数)|${a.pair}GIH（色別・デッキ分析用）|採用率|IIH|tags`,
+  );
+  // GIHは母数と出典を併記する。取得値の母数（PremierDraft全期間）と
+  // 静的値の母数（公開データセット、カタログ時点）は母集団が異なるため、
+  // 静的値には「静的」を付け、母数が取れない場合は「n=不明」と明示する。
+  const gihStr = (info: CardInfo) =>
+    `${fmt1(info.gih * 100)}(n=${info.gih_n !== null && info.gih_n !== undefined && info.gih_n > 0 ? info.gih_n : "不明"}${info.gih_source === "static" ? "・静的" : ""})`;
   const rowLine = (row: CardRow, withTags: boolean) => {
-    const ag = row.archGih !== null ? fmt1(row.archGih * 100) : "-";
+    // 色別GIHが静的値のカードは「静的」を付け、全体GIHの出典と混同しない。
+    const ag =
+      row.archGih !== null
+        ? `${fmt1(row.archGih * 100)}${row.archGihSource === "static" ? "(静的)" : ""}`
+        : "-";
     const iih = `${row.info.iih >= 0 ? "+" : ""}${fmt1(row.info.iih)}`;
-    const base = `${row.count}x ${dispName(row.name)}|${row.info.cost}|${fmt1(row.info.gih * 100)}|${ag}|${fmt0(row.inclusion * 100)}%|${iih}`;
+    const base = `${row.count}x ${dispName(row.name)}|${row.info.cost}|${gihStr(row.info)}|${ag}|${fmt0(row.inclusion * 100)}%|${iih}`;
     return withTags ? `${base}|${[...row.info.roles, ...row.info.synergy].join("+")}` : base;
   };
   const rowLines = a.rows.map((row) => rowLine(row, true));
@@ -1048,11 +1232,11 @@ export function buildPacket(a: Analysis): string {
   );
   const sideLines = a.sideCandidates.map(
     (row) =>
-      `${row.count}x ${dispName(row.name)}|${row.info.cost}|${fmt1(row.info.gih * 100)}|${row.info.roles.join("+")}`,
+      `${row.count}x ${dispName(row.name)}|${row.info.cost}|${gihStr(row.info)}|${row.info.roles.join("+")}`,
   );
   const splashLines = a.splashCandidates.map(
     (row) =>
-      `${row.count}x ${dispName(row.name)}|${row.info.cost}|${fmt1(row.info.gih * 100)}|${row.info.roles.join("+")}`,
+      `${row.count}x ${dispName(row.name)}|${row.info.cost}|${gihStr(row.info)}|${row.info.roles.join("+")}`,
   );
   // ピックセクション: 集計行（見出し・集計・除去場面）＋旗最大8行（機械判定の一次選別）。
   // 文字数削減では旗行を先に落とせるよう、集計行と旗行を分けて持つ。
@@ -1065,7 +1249,7 @@ export function buildPacket(a: Analysis): string {
     pickHead.push(
       `パック内GIH1位 ${pk.packTop}/${pk.comparable}、自色（${a.pair}）内1位 ${pk.inColorTop}/${pk.inColorComparable}（全${pk.total}ピック中、比較可能${pk.comparable}・自色内比較可能${pk.inColorComparable}）`,
     );
-    pickRemovalLineShort = `自色除去（環境平均GIH${fmt1(FORMAT_MEAN_GIH * 100)}%以上）の提示 ${pk.removalOfferScenes}場面（取った${pk.removalTakenScenes}・流した${pk.passedOwnRemovalScenes}）`;
+    pickRemovalLineShort = `自色除去（環境平均GIH${fmt1(a.formatMeanGih * 100)}%以上）の提示 ${pk.removalOfferScenes}場面（取った${pk.removalTakenScenes}・流した${pk.passedOwnRemovalScenes}）`;
     pickHead.push(
       pickRemovalLineShort +
         (pk.passedOwnRemoval.length
@@ -1245,4 +1429,12 @@ export function createLatestRequestGuard(): LatestRequestGuard {
     },
     isCurrent: (s: number) => s === seq,
   };
+}
+
+// 保存済み判定パケットから出典行（データ行）を取り出す。履歴で
+// 「判定時点の統計」を表示するために使う。パケット未保存なら空文字。
+export function packetSourceLine(packet: string): string {
+  if (!packet) return "";
+  const line = packet.split("\n").find((l) => l.startsWith("データ:"));
+  return line ?? "";
 }

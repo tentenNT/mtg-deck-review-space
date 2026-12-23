@@ -467,3 +467,164 @@ export async function runFetchStats(
     nextAvailableAt: new Date(start.getTime() + STATS_COOLDOWN_MS).toISOString(),
   };
 }
+
+// ---- クライアントへ返す統計データ（第3単位） ----
+// stats_cacheの生payloadは大きい（カード評価11項目×約340枚＋環境速度の
+// 全セット分）ため、分析に必要な項目だけに絞って返す。
+// - カード評価（全体）: 名前・GIH・母数・IIH・採用率・OH・GD・ALSA・ATA
+// - カード評価（色別）: 名前・GIH・母数・採用率（デッキ分析の色別GIHと
+//   採用率に使う分だけ。IIH等の色別値は使わないため落とす）
+// - アーキタイプ別勝率: short_name・summary判定・wins・games
+// - 環境速度: PremierDraftのレコードだけ（セット間比較の基準もPremierDraft）
+// 保持データのない項目は data=null で返し、クライアントは静的事前計算へ
+// フォールバックする。payloadが壊れている場合も同様にnullとする
+// （キャッシュを壊さず、判定を止めない）。
+
+export type StatsCardRow = {
+  name: string;
+  gih: number | null;
+  gihN: number | null;
+  // 引かなかった場合の勝率（NGIH）。IIH=GIH-NGIHの算出に使う。
+  neverGih: number | null;
+  iih: number | null;
+  playRate: number | null;
+  oh: number | null;
+  gd: number | null;
+  alsa: number | null;
+  ata: number | null;
+};
+export type StatsColorRow = {
+  shortName: string;
+  isSummary: boolean;
+  wins: number;
+  games: number;
+};
+export type StatsSpeedRow = {
+  expansion: string;
+  avgTurns: number;
+  sampleSize: number;
+  // ターン数（文字列キー）→ 試合数。分布が無い場合は空。
+  turns: Record<string, number>;
+};
+export type StatsDataItem = {
+  key: string;
+  state: string; // 'ok' | 'error' | 'unfetched'
+  fetchedAt: string;
+  error: string;
+  cards: StatsCardRow[] | null;
+  colorRows: StatsColorRow[] | null;
+  speedRows: StatsSpeedRow[] | null;
+};
+export type StatsData = { items: StatsDataItem[] };
+
+const numOrNull = (v: unknown): number | null => (isFiniteNumber(v) ? v : null);
+
+function trimCardRows(payloadJson: string, detailed: boolean): StatsCardRow[] | null {
+  try {
+    const data: unknown = JSON.parse(payloadJson);
+    if (!Array.isArray(data)) return null;
+    const rows: StatsCardRow[] = [];
+    for (const row of data) {
+      const r = asRecord(row);
+      if (typeof r.name !== "string" || r.name.trim() === "") continue;
+      rows.push({
+        name: r.name,
+        gih: numOrNull(r.ever_drawn_win_rate),
+        gihN: numOrNull(r.ever_drawn_game_count),
+        neverGih: detailed ? numOrNull(r.never_drawn_win_rate) : null,
+        iih: detailed ? numOrNull(r.drawn_improvement_win_rate) : null,
+        playRate: numOrNull(r.play_rate),
+        oh: detailed ? numOrNull(r.opening_hand_win_rate) : null,
+        gd: detailed ? numOrNull(r.drawn_win_rate) : null,
+        alsa: detailed ? numOrNull(r.avg_seen) : null,
+        ata: detailed ? numOrNull(r.avg_pick) : null,
+      });
+    }
+    return rows.length > 0 ? rows : null;
+  } catch {
+    return null;
+  }
+}
+
+function trimColorRows(payloadJson: string): StatsColorRow[] | null {
+  try {
+    const data: unknown = JSON.parse(payloadJson);
+    if (!Array.isArray(data)) return null;
+    const rows: StatsColorRow[] = [];
+    for (const row of data) {
+      const r = asRecord(row);
+      if (!isFiniteNumber(r.wins) || !isFiniteNumber(r.games)) continue;
+      rows.push({
+        shortName: typeof r.short_name === "string" ? r.short_name : "",
+        isSummary: r.is_summary === true,
+        wins: r.wins,
+        games: r.games,
+      });
+    }
+    return rows.length > 0 ? rows : null;
+  } catch {
+    return null;
+  }
+}
+
+function trimTurns(v: unknown): Record<string, number> {
+  const turns: Record<string, number> = {};
+  if (Array.isArray(v)) {
+    // 配列形式は添字＝ターン数として読む（0番目は使わない）。
+    v.forEach((n, i) => {
+      if (i > 0 && isFiniteNumber(n) && n > 0) turns[String(i)] = n;
+    });
+  } else if (v && typeof v === "object") {
+    for (const [k, n] of Object.entries(v as Record<string, unknown>)) {
+      if (/^\d+$/.test(k) && isFiniteNumber(n) && n > 0) turns[k] = n;
+    }
+  }
+  return turns;
+}
+
+function trimSpeedRows(payloadJson: string): StatsSpeedRow[] | null {
+  try {
+    const data = asRecord(JSON.parse(payloadJson) as unknown).data;
+    if (!Array.isArray(data)) return null;
+    const rows: StatsSpeedRow[] = [];
+    for (const row of data) {
+      const r = asRecord(row);
+      if (r.event_type !== "PremierDraft") continue;
+      if (typeof r.expansion !== "string") continue;
+      if (!isFiniteNumber(r.average_game_length) || !isFiniteNumber(r.sample_size)) continue;
+      rows.push({
+        expansion: r.expansion,
+        avgTurns: r.average_game_length,
+        sampleSize: r.sample_size,
+        turns: trimTurns(r.turns),
+      });
+    }
+    return rows.length > 0 ? rows : null;
+  } catch {
+    return null;
+  }
+}
+
+export async function getStatsData(ctx: Ctx): Promise<StatsData> {
+  const rows = await readAllRows(ctx);
+  return {
+    items: STATS_ITEMS.map((item) => {
+      const row = rows.get(item.key);
+      const hasCache = Boolean(row?.fetchedAt && row.payloadJson);
+      return {
+        key: item.key,
+        state: row ? row.state : "unfetched",
+        fetchedAt: row?.fetchedAt ? row.fetchedAt.toISOString() : "",
+        error: row?.error ?? "",
+        cards:
+          hasCache && item.kind === "card"
+            ? trimCardRows(row?.payloadJson ?? "", item.key === "card_all")
+            : null,
+        colorRows:
+          hasCache && item.kind === "color" ? trimColorRows(row?.payloadJson ?? "") : null,
+        speedRows:
+          hasCache && item.kind === "speed" ? trimSpeedRows(row?.payloadJson ?? "") : null,
+      };
+    }),
+  };
+}
