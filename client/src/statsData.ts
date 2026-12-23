@@ -11,7 +11,6 @@ export type StatsCardRowLike = {
   gihN: number | null;
   neverGih: number | null;
   iih: number | null;
-  playRate: number | null;
   oh: number | null;
   gd: number | null;
   alsa: number | null;
