@@ -590,6 +590,18 @@ describe("analyze: マナ源（#15）", () => {
     expect(packet).toContain("death_ping");
   });
 
+  test("役割タグはTaggerのみ: Blastoneuronは除去に数えない（#37）", () => {
+    const a = analyze(
+      ["Deck", "1 Blastoneuron", "9 Swamp", "8 Forest"].join("\n"),
+      "",
+      "",
+    );
+    expect(a.removal).toBe(0);
+    const line = buildPacket(a).split("\n").find((l) => l.includes("Blastoneuron"));
+    expect(line).toBeDefined();
+    expect(line).not.toContain("removal");
+  });
+
   test("無色ピップ{C}は汎用マナと区別して源不足を検出する（#15レビュー）", () => {
     const req = manaRequirementsOf("{1}{C}");
     expect(req.required.C).toBe(1);
