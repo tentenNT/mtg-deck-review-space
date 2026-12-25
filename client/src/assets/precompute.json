@@ -838,9 +838,7 @@
    "spacecraft": false,
    "land": false,
    "produced_mana": "",
-   "roles": [
-    "removal"
-   ],
+   "roles": [],
    "synergy": [
     "graveyard_leave_payoff",
     "token_maker",
@@ -2583,7 +2581,7 @@
    "land": false,
    "produced_mana": "",
    "roles": [
-    "removal_conditional"
+    "removal"
    ],
    "synergy": [
     "sacrifice_outlet"
@@ -3907,7 +3905,7 @@
    "land": false,
    "produced_mana": "",
    "roles": [
-    "removal_conditional",
+    "removal",
     "removal_noncreature"
    ],
    "synergy": [
@@ -4821,7 +4819,7 @@
    "land": false,
    "produced_mana": "BGRUW",
    "roles": [
-    "removal_conditional"
+    "removal"
    ],
    "synergy": [
     "landfall_enabler",
@@ -5134,7 +5132,7 @@
    "land": false,
    "produced_mana": "",
    "roles": [
-    "removal_conditional"
+    "removal"
    ],
    "synergy": [],
    "tagger": [
@@ -6767,7 +6765,7 @@
    "land": false,
    "produced_mana": "",
    "roles": [
-    "removal_conditional"
+    "removal"
    ],
    "synergy": [],
    "tagger": [
@@ -7062,7 +7060,7 @@
    "land": false,
    "produced_mana": "",
    "roles": [
-    "removal_conditional",
+    "removal",
     "removal_noncreature"
    ],
    "synergy": [],
@@ -8403,7 +8401,7 @@
    "land": false,
    "produced_mana": "",
    "roles": [
-    "removal_conditional",
+    "removal",
     "draw"
    ],
    "synergy": [],
@@ -9298,7 +9296,7 @@
    "land": false,
    "produced_mana": "",
    "roles": [
-    "removal_conditional"
+    "removal"
    ],
    "synergy": [],
    "tagger": [
@@ -10047,7 +10045,7 @@
    "land": true,
    "produced_mana": "BCGRUW",
    "roles": [
-    "removal_conditional"
+    "removal"
    ],
    "synergy": [
     "landfall_enabler",
@@ -11671,7 +11669,7 @@
    "land": false,
    "produced_mana": "",
    "roles": [
-    "removal_conditional",
+    "removal",
     "removal_noncreature",
     "draw"
    ],
@@ -11948,7 +11946,7 @@
    "land": false,
    "produced_mana": "",
    "roles": [
-    "removal_conditional",
+    "removal",
     "removal_noncreature",
     "draw"
    ],
@@ -12837,7 +12835,7 @@
    "land": false,
    "produced_mana": "",
    "roles": [
-    "removal_conditional"
+    "removal"
    ],
    "synergy": [
     "counter"
@@ -15067,7 +15065,7 @@
   "BG": {
    "n": 302,
    "creatures": 16.0,
-   "removal": 5.0,
+   "removal": 4.0,
    "tricks": 1.0,
    "dependent": 2.0,
    "lands": 17.0,
@@ -15145,7 +15143,7 @@
   "WB": {
    "n": 222,
    "creatures": 15.0,
-   "removal": 6.0,
+   "removal": 5.0,
    "tricks": 1.0,
    "dependent": 1.0,
    "lands": 17.0,
@@ -16876,16 +16874,16 @@
     "gih": 0.596
    },
    {
-    "name": "Blastoneuron",
-    "gih": 0.5959
-   },
-   {
     "name": "Resistance Is Futile",
     "gih": 0.5923
    },
    {
     "name": "Locutus, the One Who Speaks",
     "gih": 0.5818
+   },
+   {
+    "name": "He's Dead, Jim",
+    "gih": 0.5782
    }
   ],
   "R": [

@@ -24,49 +24,24 @@ _tagger_path = CACHE / "trk_tagger_tags.json"
 if _tagger_path.exists():
     TAGGER = {k: set(v) for k, v in json.loads(_tagger_path.read_text()).items()}
 
-ROLE_OVERRIDES = {
-    "Perils of the Past": ["trick"],
-    "Dathon and Picard at El-Adrel": ["trick"],
-    "Captain's Tutelage": ["aura_trick"],
-    "I'm a Doctor, Not a . . .": ["trick"],
-    "Common Goal": ["bite"],
-    "Dahar Master": ["removal_conditional"],
-    "U.S.S. Excelsior, Cutting Edge": ["removal_conditional"],
-}
-
-def role_tags(name, row):
-    """Taggerで何も付かない場合のオラクルテキスト・ヒューリスティック。"""
-    if name in ROLE_OVERRIDES:
-        return ROLE_OVERRIDES[name]
-    txt = str(row.get("oracle_text_en") or "")
-    tags = []
-    if re.search(r"(destroy|exile) target (creature|permanent|nonland permanent)", txt, re.I):
-        tags.append("removal")
-    if re.search(r"when .* dies.*deals \d+ damage", txt, re.I | re.S):
-        tags.append("death_ping")
-    elif re.search(r"deals \d+ damage to (any target|target creature)", txt, re.I):
-        tags.append("removal")
-    if re.search(r"deal damage equal to (its|their) power to target creature", txt, re.I):
-        tags.append("bite")
-    if re.search(r"target creature gets \+\d+/\+\d+.*until end of turn", txt, re.I) and "Instant" in str(row.get("type_line_en")):
-        tags.append("trick")
-    if "Aura" in str(row.get("type_line_en")) and "Enchant creature" in txt:
-        tags.append("aura_trick")
-    return tags
-
-
-COND_RE = re.compile(r"tapped|attacking|blocking|with power|with toughness|with mana value|unless|discard|sacrifice a|equal to", re.I)
-
 def merged_roles(name, row):
-    """Role tags: Scryfall Tagger primary, oracle-text heuristics as supplement."""
-    txt = str(row.get("oracle_text_en") or "")
+    """Role tags: Scryfall Tagger のタグのみから変換する。
+
+    オラクルテキストのヒューリスティック補完や手動上書きは使わない
+    （誤一致で除去でないカードに removal が付いたため、Issue #37）。
+    Taggerで役割が付かないカードは役割なしとして扱う。
+    aura_trick の区別だけはカードタイプ（Auraかどうか）による分類で、
+    役割の有無自体は combat-trick タグで決まる。
+    """
     T = TAGGER.get(name, set())
     roles = []
-    death_ping = bool(re.search(r"when .* dies, .* deals \d+ damage", txt, re.I))
+    # 死亡時ダメージは Tagger の death-trigger-self + burn 系タグで識別し、
+    # 通常の除去には含めない
+    death_ping = "death-trigger-self" in T and bool(T & {"burn-creature", "removal-burn"})
     creature_removal = bool(T & {"removal-creature", "sweeper", "removal-sacrifice"}) and not death_ping
     if creature_removal:
         conditional = bool(T & {"removal-fight", "one-sided-fight", "removal-toughness", "removal-sacrifice"}) \
-            or bool(COND_RE.search(txt)) or "modal" in T
+            or "modal" in T
         roles.append("removal_conditional" if conditional else "removal")
     if T & {"removal-artifact", "removal-enchantment"}:
         # 非クリーチャー除去は通常の除去枚数に含めず、別roleで保持する
@@ -85,8 +60,6 @@ def merged_roles(name, row):
         roles.append("ramp")
     if death_ping:
         roles.append("death_ping")
-    if not roles:  # fallback to text heuristics when Tagger has nothing functional
-        roles = role_tags(name, row)
     return roles
 
 def synergy_tags(name, row):

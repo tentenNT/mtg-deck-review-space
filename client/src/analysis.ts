@@ -1,7 +1,6 @@
 // packet.py / picklog.py / deck_review.py の計算をJSで再現したもの。
 // データは埋め込みの precompute.json（TRK 341カード、トロフィーテンプレート等）。
-// カードの roles / synergy は Scryfall Tagger（oracle-tags）を主、
-// オラクルテキストのヒューリスティックを補として再計算した併用版。
+// カードの roles は Scryfall Tagger（oracle-tags）のみから変換したもの（Issue #37）。
 import precompute from "./assets/precompute.json";
 import { environmentLines, iihToPp, type StatsOverlay } from "./statsData";
 

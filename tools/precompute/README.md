@@ -28,21 +28,19 @@ pip install pandas pyarrow
 
 ## roles の変換規則（`merged_roles()`）
 
-Scryfall Taggerのタグを主、オラクルテキストのヒューリスティックを補として、分析用roleへ変換します。複数の独立した機能を持つカードは複数のroleを持ちます。
+Scryfall Taggerのタグのみから分析用roleへ変換します。オラクルテキストのヒューリスティック補完や手動上書きは使いません（誤一致で除去でないカードに `removal` が付いたため）。Taggerで役割が付かないカードは役割なしとして扱います。複数の独立した機能を持つカードは複数のroleを持ちます。
 
 | role | 条件 |
 |---|---|
-| `removal` / `removal_conditional` | Taggerに `removal-creature` / `sweeper` / `removal-sacrifice` がある。fight系・toughness・sacrificeタグ、条件語（tapped、attacking、unless等）、または `modal` タグがあれば条件付き。死亡時ダメージ（`death_ping`）は除去に含めない |
+| `removal` / `removal_conditional` | Taggerに `removal-creature` / `sweeper` / `removal-sacrifice` がある。fight系・toughness・sacrificeタグ、または `modal` タグがあれば条件付き。死亡時ダメージ（`death_ping`）は除去に含めない |
 | `removal_noncreature` | Taggerに `removal-artifact` / `removal-enchantment` がある。**通常のクリーチャー除去枚数には含めず**、判定パケットで別枠集計する。対象の違いは `tagger` 原文にも保持される |
 | `bite` | `one-sided-fight` / `removal-fight` |
-| `trick` / `aura_trick` | `combat-trick`（Auraなら `aura_trick`） |
+| `trick` / `aura_trick` | `combat-trick`（カードタイプがAuraなら `aura_trick`。役割の有無自体はタグで決まる） |
 | `counterspell` | `counterspell*` |
 | `bounce` | `bounce` / `removal-bounce` |
 | `draw` | `draw` / `pure-draw` / `cantrip` / `impulsive-draw` 等 |
 | `ramp` | `ramp` / `land-ramp` / `mana-rock` / `mana-dork` 等 |
-| `death_ping` | 「死亡時にN点ダメージ」のテキスト |
-
-Taggerで何も付かない場合だけ、オラクルテキストのヒューリスティック（`role_tags()`、手動上書き `ROLE_OVERRIDES` 含む）へフォールバックします。
+| `death_ping` | `death-trigger-self` と burn系（`burn-creature` / `removal-burn`）の両方 |
 
 性質の異なる効果は混同しません。たとえばタップ封じオーラ（`lockdown-creature`）は現時点で除去roleに含めず、必要になれば独立roleとして扱います（Issue #23）。
 
